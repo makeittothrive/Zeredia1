@@ -1,0 +1,32 @@
+from django.contrib import admin
+
+from .models import CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
+
+
+class PaymentTransactionInline(admin.TabularInline):
+    model = PaymentTransaction
+    extra = 0
+
+
+@admin.register(Payment)
+class PaymentAdmin(admin.ModelAdmin):
+    list_display = ("tenant", "type", "period_label", "amount", "due_date", "computed_status")
+    list_filter = ("type",)
+    search_fields = ("tenant__full_name", "period_label")
+    inlines = [PaymentTransactionInline]
+
+    @admin.display(description="Status")
+    def computed_status(self, obj):
+        return obj.computed_status
+
+
+@admin.register(CustomIncomeCategory)
+class CustomIncomeCategoryAdmin(admin.ModelAdmin):
+    list_display = ("name",)
+    search_fields = ("name",)
+
+
+@admin.register(CustomIncome)
+class CustomIncomeAdmin(admin.ModelAdmin):
+    list_display = ("category", "property", "amount", "method", "date")
+    list_filter = ("category", "property", "method")

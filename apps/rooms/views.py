@@ -1,0 +1,69 @@
+from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from apps.common.permissions import IsSuperAdminOrOwnPropertyStaff, IsSuperAdminOrReadOnly
+
+from .models import Room, RoomType
+from .serializers import RoomSerializer, RoomStatusSerializer, RoomTypeSerializer, RoomWriteSerializer
+
+
+class RoomTypeViewSet(viewsets.ModelViewSet):
+    """
+    CRUD for room types (e.g. 'Studio', '2 Bedroom', 'Deluxe Studio').
+    Everyone authenticated can list (to populate the frontend's Add/Edit
+    Room dropdown); only super_admin can create/edit/delete a type.
+    Mirrors apps.properties.PropertyTypeViewSet exactly.
+    """
+
+    queryset = RoomType.objects.all()
+    serializer_class = RoomTypeSerializer
+    permission_classes = [IsAuthenticated, IsSuperAdminOrReadOnly]
+    search_fields = ["name"]
+    ordering_fields = ["name"]
+
+
+class RoomViewSet(viewsets.ModelViewSet):
+    """
+    - super_admin: full CRUD over every room, including rent/discounts.
+    - staff: read-only on the main endpoints, automatically scoped to
+      rooms in their own property, PLUS a narrow `status`-only write via
+      the `set_status` action below (e.g. flagging maintenance).
+    """
+
+    permission_classes = [IsAuthenticated, IsSuperAdminOrReadOnly]
+    filterset_fields = ["property", "status", "rent_term", "floor"]
+    search_fields = ["number", "room_type"]
+    ordering_fields = ["rent", "floor", "number", "created_at"]
+
+    def get_queryset(self):
+        qs = Room.objects.select_related("property", "property__group").prefetch_related(
+            "assets", "discount_periods"
+        )
+        user = self.request.user
+        if user.is_super_admin:
+            return qs
+        return qs.filter(property_id=user.property_id) if user.property_id else qs.none()
+
+    def get_serializer_class(self):
+        if self.action in ("list", "retrieve"):
+            return RoomSerializer
+        return RoomWriteSerializer
+
+    def get_permissions(self):
+        if self.action == "set_status":
+            return [IsAuthenticated(), IsSuperAdminOrOwnPropertyStaff()]
+        return [IsAuthenticated(), IsSuperAdminOrReadOnly()]
+
+    @action(detail=True, methods=["patch"], url_path="status")
+    def set_status(self, request, pk=None):
+        """Staff may flag/clear maintenance on rooms in their own property;
+        super_admin may do this on any room. This is the only write staff
+        get on Room - everything else (rent, assets, discounts, create,
+        delete) stays super_admin-only."""
+        room = self.get_object()
+        serializer = RoomStatusSerializer(room, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(RoomSerializer(room, context=self.get_serializer_context()).data)

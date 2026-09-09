@@ -1,0 +1,114 @@
+from rest_framework import serializers
+
+from .models import Property, PropertyGroup, PropertyType
+
+
+class PropertyGroupSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PropertyGroup
+        fields = ["id", "name", "code", "color_hex"]
+
+
+class PropertyTypeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PropertyType
+        fields = ["id", "name"]
+
+
+class PropertyLiteSerializer(serializers.ModelSerializer):
+    """Minimal representation, safe to nest inside User/Room payloads."""
+
+    group = PropertyGroupSerializer(read_only=True)
+    property_type = PropertyTypeSerializer(read_only=True)
+
+    class Meta:
+        model = Property
+        fields = ["id", "name", "group", "property_type"]
+
+
+class PropertySerializer(serializers.ModelSerializer):
+    """
+    Full representation for list/retrieve. Room occupancy counts use the
+    same effective-status logic as Room.get_effective_status() (via the
+    shared `room_status_counts` helper) - maintenance always wins, then
+    "has an active tenant" = occupied, else vacant.
+    """
+
+    group = PropertyGroupSerializer(read_only=True)
+    group_id = serializers.PrimaryKeyRelatedField(
+        source="group", queryset=PropertyGroup.objects.all(), write_only=True, required=False, allow_null=True
+    )
+    property_type = PropertyTypeSerializer(read_only=True)
+    property_type_id = serializers.PrimaryKeyRelatedField(
+        source="property_type", queryset=PropertyType.objects.all(), write_only=True
+    )
+    room_stats = serializers.SerializerMethodField()
+    active_tenant_count = serializers.SerializerMethodField()
+    stats = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Property
+        fields = [
+            "id",
+            "name",
+            "group",
+            "group_id",
+            "property_type",
+            "property_type_id",
+            "address",
+            "city",
+            "country",
+            "is_active",
+            "notes",
+            "room_stats",
+            "active_tenant_count",
+            "stats",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+
+    def get_room_stats(self, obj):
+        from apps.rooms.services import room_status_counts
+
+        return room_status_counts(obj.rooms.all())
+
+    def get_active_tenant_count(self, obj):
+        try:
+            from apps.tenants.models import Tenant
+
+            return Tenant.objects.filter(room__property_id=obj.id, status=Tenant.Status.ACTIVE).count()
+        except LookupError:
+            return 0
+
+    def get_stats(self, obj):
+        """
+        The exact shape the frontend's Properties page cards read
+        (`prop.stats.*` in pages/Properties.jsx) - occupied/vacant/
+        maintenance/activeTenants for everyone, plus netIncome/
+        advanceReturned for super_admin only (user guide s5: "Staff see
+        only their own property, with the financial figure shown as
+        restricted"). The two money fields are omitted rather than zeroed
+        for staff, mirroring how apps.dashboard withholds `financials`
+        entirely from non-admins, so a restricted figure never reaches a
+        staff response even before the frontend's own RD/"restricted" UI
+        would have hidden it.
+        """
+        counts = self.get_room_stats(obj)
+        stats = {
+            "occupied": counts["occupied"],
+            "vacant": counts["vacant"],
+            "maintenance": counts["maintenance"],
+            "activeTenants": self.get_active_tenant_count(obj),
+        }
+
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user is not None and getattr(user, "is_super_admin", False):
+            from .services import property_net_income
+
+            net_income, advance_returned = property_net_income(obj)
+            stats["netIncome"] = net_income
+            stats["advanceReturned"] = advance_returned
+
+        return stats

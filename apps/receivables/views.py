@@ -1,0 +1,261 @@
+from decimal import Decimal, InvalidOperation
+
+from django.db import transaction
+from django.db.models import Q, Sum
+from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.common.permissions import IsSuperAdmin, IsSuperAdminOrReadOnly, ScopedToOwnProperty
+
+from .models import CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
+from .serializers import (
+    CustomIncomeCategorySerializer,
+    CustomIncomeSerializer,
+    PaymentSerializer,
+    PaymentWriteSerializer,
+)
+
+
+def _parse_amount(raw, field_name="amount"):
+    try:
+        amount = Decimal(str(raw))
+    except (InvalidOperation, TypeError):
+        raise ValidationError({field_name: "Must be a valid decimal number."})
+    if amount <= 0:
+        raise ValidationError({field_name: "Must be greater than zero."})
+    return amount
+
+
+class PaymentViewSet(viewsets.ModelViewSet):
+    """
+    Rent + advance receivables. Super_admin sees every property; staff
+    are scoped to their own assigned property (both at the list level,
+    via get_queryset(), and at the object level for direct-id access,
+    via ScopedToOwnProperty).
+
+    `status` query param filters by the *computed* status (paid / partial
+    / pending / overdue) even though it isn't a stored column.
+    """
+
+    permission_classes = [IsAuthenticated, ScopedToOwnProperty]
+    filterset_fields = ["tenant", "tenant__room", "tenant__room__property", "type"]
+    search_fields = ["tenant__full_name", "period_label"]
+    ordering_fields = ["due_date", "amount", "created_at"]
+
+    def get_permissions(self):
+        # Create/record-payment/list/retrieve are open to both roles
+        # (staff record rent collected at their own property); delete is
+        # Admin-only (user guide s10/s15: "Delete (trash icon - Admin
+        # only)") - ScopedToOwnProperty alone only checks *whose* property
+        # a payment belongs to, not the requester's role, so destroy
+        # additionally requires IsSuperAdmin. Mirrors ExpenseViewSet.
+        if self.action == "destroy":
+            return [IsAuthenticated(), IsSuperAdmin()]
+        return super().get_permissions()
+
+    def get_queryset(self):
+        qs = Payment.objects.select_related(
+            "tenant", "tenant__room", "tenant__room__property"
+        ).prefetch_related("transactions")
+        if not self.request.user.is_super_admin:
+            qs = qs.filter(tenant__room__property_id=self.request.user.property_id)
+        status_param = self.request.query_params.get("status")
+        if status_param:
+            matching_ids = [p.id for p in qs if p.computed_status == status_param]
+            qs = qs.filter(id__in=matching_ids)
+        return qs
+
+    def get_serializer_class(self):
+        if self.action in ("list", "retrieve"):
+            return PaymentSerializer
+        return PaymentWriteSerializer
+
+    def destroy(self, request, *args, **kwargs):
+        """A rent/advance invoice that already has money recorded against it
+        can't be deleted - its PaymentTransaction rows would cascade away
+        and the collection history would be lost. Reverse the payment(s)
+        first. (PaymentTransaction.payment is CASCADE, not PROTECT, since a
+        fully-unpaid invoice should still delete cleanly - so this has to
+        be enforced here rather than by the DB.)"""
+        payment = self.get_object()
+        if payment.transactions.exists():
+            raise ValidationError(
+                {
+                    "detail": (
+                        "Cannot delete this receivable - it already has payment(s) recorded "
+                        "against it. Reverse the payment(s) first."
+                    )
+                }
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="record-payment")
+    def record_payment(self, request, pk=None):
+        """Records a single collection (full or partial) against this payment."""
+        amount = _parse_amount(request.data.get("amount"))
+        method = request.data.get("method")
+        date = request.data.get("date")
+        if method not in ("cash", "bank"):
+            raise ValidationError({"method": "Must be 'cash' or 'bank'."})
+        if not date:
+            raise ValidationError({"date": "This field is required."})
+
+        # get_object() runs the normal get_queryset() + permission checks
+        # first, so an unauthorized/cross-property request is rejected
+        # before we ever take a row lock.
+        payment = self.get_object()
+
+        with transaction.atomic():
+            payment = Payment.objects.select_for_update().get(pk=payment.pk)
+            balance = payment.balance
+            if amount > balance:
+                raise ValidationError({"amount": f"Exceeds the remaining balance of {balance}."})
+            PaymentTransaction.objects.create(payment=payment, amount=amount, method=method, date=date)
+
+        payment.refresh_from_db()
+        return Response(PaymentSerializer(payment, context=self.get_serializer_context()).data)
+
+    @action(detail=False, methods=["get"], url_path="outstanding-by-room")
+    def outstanding_by_room(self, request):
+        """All not-yet-fully-paid receivables for every tenant currently tied to a room."""
+        room_id = request.query_params.get("room")
+        if not room_id:
+            raise ValidationError({"room": "This query parameter is required."})
+        qs = self.get_queryset().filter(tenant__room_id=room_id)
+        outstanding = [p for p in qs if p.computed_status != "paid"]
+        return Response(PaymentSerializer(outstanding, many=True, context=self.get_serializer_context()).data)
+
+    @action(detail=False, methods=["post"], url_path="record-by-room")
+    def record_by_room(self, request):
+        """
+        Bulk-records collections for several outstanding payments in one
+        room at once (same date/method for all) - powers the frontend's
+        "Record by Room" modal.
+
+        Body: {"room": "<uuid>", "method": "cash", "date": "2026-05-25",
+               "entries": [{"payment": "<uuid>", "amount": 500}, ...]}
+
+        The whole batch is one transaction: if any entry is invalid or
+        would overdraw its payment, nothing in the batch is recorded.
+        """
+        room_id = request.data.get("room")
+        method = request.data.get("method")
+        date = request.data.get("date")
+        entries = request.data.get("entries") or []
+
+        if not room_id:
+            raise ValidationError({"room": "This field is required."})
+        if method not in ("cash", "bank"):
+            raise ValidationError({"method": "Must be 'cash' or 'bank'."})
+        if not date:
+            raise ValidationError({"date": "This field is required."})
+        if not entries:
+            raise ValidationError({"entries": "At least one entry is required."})
+
+        updated_payments = []
+        with transaction.atomic():
+            for entry in entries:
+                payment_id = entry.get("payment")
+                if not payment_id:
+                    raise ValidationError({"entries": "Each entry needs a 'payment' id."})
+                try:
+                    # self.get_queryset() (not Payment.objects) so staff can't
+                    # reach a payment outside their own property this way either.
+                    payment = self.get_queryset().select_for_update().get(id=payment_id, tenant__room_id=room_id)
+                except Payment.DoesNotExist:
+                    raise ValidationError({"entries": f"Payment {payment_id} does not belong to room {room_id}."})
+
+                amount = _parse_amount(entry.get("amount"), field_name="entries.amount")
+                balance = payment.balance
+                if amount > balance:
+                    raise ValidationError(
+                        {"entries": f"Amount for payment {payment_id} exceeds its remaining balance of {balance}."}
+                    )
+                PaymentTransaction.objects.create(payment=payment, amount=amount, method=method, date=date)
+                updated_payments.append(payment)
+
+        for p in updated_payments:
+            p.refresh_from_db()
+        serializer = PaymentSerializer(updated_payments, many=True, context=self.get_serializer_context())
+        return Response(serializer.data)
+
+
+class CustomIncomeCategoryViewSet(viewsets.ModelViewSet):
+    """Custom-income categories (e.g. 'Parking Fee') are a shared lookup
+    list, not property-scoped data - staff can read them (needed to fill
+    the category dropdown when logging their own property's income) but
+    only super_admin can add/rename/delete one."""
+
+    queryset = CustomIncomeCategory.objects.all()
+    serializer_class = CustomIncomeCategorySerializer
+    permission_classes = [IsAuthenticated, IsSuperAdminOrReadOnly]
+    search_fields = ["name"]
+
+
+class CustomIncomeViewSet(viewsets.ModelViewSet):
+    """One-off income entries not tied to a tenancy. Super_admin sees every
+    property; staff are scoped to their own property's entries plus any
+    company-wide (property=None) ones."""
+
+    serializer_class = CustomIncomeSerializer
+    permission_classes = [IsAuthenticated, ScopedToOwnProperty]
+    filterset_fields = ["property", "category", "method"]
+    ordering_fields = ["date", "amount", "created_at"]
+
+    def get_permissions(self):
+        # Same reasoning as PaymentViewSet above: delete is Admin-only
+        # per the user guide, even though create/list are open to staff.
+        if self.action == "destroy":
+            return [IsAuthenticated(), IsSuperAdmin()]
+        return super().get_permissions()
+
+    def get_queryset(self):
+        qs = CustomIncome.objects.select_related("property", "category").all()
+        user = self.request.user
+        if not user.is_super_admin:
+            qs = qs.filter(Q(property_id=user.property_id) | Q(property__isnull=True))
+        return qs
+
+
+class ReceivablesSummaryView(APIView):
+    """
+    GET /api/v1/receivables/summary/
+
+    The stat-card figures on the frontend's Receivables page: total
+    collected (rent + advance + custom income), pending balance, overdue
+    (amount + count), and custom income total (+ count). Super_admin sees
+    every property's figures; staff see only their own property's (plus
+    company-wide custom income).
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        payments = Payment.objects.prefetch_related("transactions").all()
+        custom_income = CustomIncome.objects.all()
+        if not request.user.is_super_admin:
+            payments = payments.filter(tenant__room__property_id=request.user.property_id)
+            custom_income = custom_income.filter(
+                Q(property_id=request.user.property_id) | Q(property__isnull=True)
+            )
+
+        total_collected = sum(p.collected_amount for p in payments)
+        total_pending_balance = sum(p.balance for p in payments if p.computed_status != "paid")
+        overdue_payments = [p for p in payments if p.computed_status == "overdue"]
+        total_overdue = sum(p.balance for p in overdue_payments)
+
+        custom_income_total = custom_income.aggregate(total=Sum("amount"))["total"] or 0
+        custom_income_count = custom_income.count()
+
+        return Response(
+            {
+                "total_collected": total_collected + custom_income_total,
+                "pending_balance": total_pending_balance,
+                "overdue": {"amount": total_overdue, "count": len(overdue_payments)},
+                "custom_income": {"total": custom_income_total, "count": custom_income_count},
+            }
+        )
