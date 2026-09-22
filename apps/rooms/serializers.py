@@ -52,6 +52,10 @@ class RoomSerializer(serializers.ModelSerializer):
     property_id = serializers.PrimaryKeyRelatedField(
         source="property", queryset=Property.objects.all(), write_only=True
     )
+    room_type = RoomTypeSerializer(read_only=True)
+    room_type_id = serializers.PrimaryKeyRelatedField(
+        source="room_type", queryset=RoomType.objects.all(), write_only=True
+    )
     assets = serializers.SerializerMethodField()
     discount_periods = RoomDiscountPeriodSerializer(many=True, read_only=True)
     current_active_discount = serializers.SerializerMethodField()
@@ -66,6 +70,7 @@ class RoomSerializer(serializers.ModelSerializer):
             "number",
             "floor",
             "room_type",
+            "room_type_id",
             "rent",
             "rent_term",
             "status",

@@ -54,8 +54,8 @@ class Room(TimeStampedModel):
     )
     number = models.CharField(max_length=20, help_text="Room / unit number, e.g. '101'.")
     floor = models.IntegerField(default=1)
-    room_type = models.CharField(
-        max_length=100, help_text="Free text, e.g. 'Studio', '2 Bedroom', 'Deluxe Studio'."
+    room_type = models.ForeignKey(
+        RoomType, on_delete=models.PROTECT, related_name="rooms"
     )
     rent = models.DecimalField(max_digits=10, decimal_places=2)
     rent_term = models.CharField(max_length=10, choices=Term.choices, default=Term.MONTHLY)

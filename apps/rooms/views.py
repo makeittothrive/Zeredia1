@@ -34,7 +34,7 @@ class RoomViewSet(viewsets.ModelViewSet):
 
     permission_classes = [IsAuthenticated, IsSuperAdminOrReadOnly]
     filterset_fields = ["property", "status", "rent_term", "floor"]
-    search_fields = ["number", "room_type"]
+    search_fields = ["number", "room_type__name"]
     ordering_fields = ["rent", "floor", "number", "created_at"]
 
     def get_queryset(self):
