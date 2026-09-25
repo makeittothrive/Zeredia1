@@ -24,6 +24,13 @@ class User(AbstractUser):
         STAFF = "staff", "Staff"
 
     role = models.CharField(max_length=20, choices=Roles.choices, default=Roles.STAFF)
+    is_broker = models.BooleanField(
+        default=False,
+        help_text="When set, this staff member's name is also offered as a broker option "
+        "when checking in a tenant, alongside free-text broker names. Keeping this on "
+        "creates/updates a matching row in brokers.Broker (see Broker.sync_staff_broker, "
+        "wired up via accounts.signals on every User save).",
+    )
     property = models.ForeignKey(
         "properties.Property",
         on_delete=models.SET_NULL,

@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from apps.common.money import round_money
 from apps.properties.models import Property
 from apps.properties.serializers import PropertyLiteSerializer
 from apps.tenants.models import Tenant
@@ -64,6 +65,10 @@ class PaymentWriteSerializer(serializers.ModelSerializer):
         model = Payment
         fields = ["id", "tenant", "type", "amount", "due_date", "period_label"]
         read_only_fields = ["id"]
+
+    def validate_amount(self, value):
+        # Invoices are whole dirhams (see common.money.round_money).
+        return round_money(value)
 
     def validate_tenant(self, tenant):
         # Staff are scoped to their own property (PaymentViewSet.get_queryset()

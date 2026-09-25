@@ -1,6 +1,16 @@
 from django.contrib import admin
 
-from .models import Tenant, TenantDiscountPeriod, TenantDocument
+from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile
+
+
+@admin.register(TenantProfile)
+class TenantProfileAdmin(admin.ModelAdmin):
+    list_display = ("full_name", "phone", "id_type", "id_number", "stay_count", "is_blacklisted")
+    list_filter = ("is_blacklisted",)
+    search_fields = ("full_name", "phone", "id_number")
+
+    def stay_count(self, obj):
+        return obj.tenancies.count()
 
 
 class TenantDocumentInline(admin.TabularInline):

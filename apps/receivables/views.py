@@ -58,6 +58,27 @@ class PaymentViewSet(viewsets.ModelViewSet):
         return super().get_permissions()
 
     def get_queryset(self):
+        # Open-ended (no check-out date) active tenancies are billed in
+        # arrears up through "today" (see billing.sync_rent_schedule) -
+        # there's no cron/scheduled job in this project to advance that
+        # billing as real time passes, so instead it's kept caught up
+        # here, on every receivables read: re-sync any active tenant
+        # (scoped the same way the rest of this queryset is) who has no
+        # check-out date yet, picking up any billing cycle that has
+        # fully elapsed since the last time this ran. Already-paid
+        # periods are always left untouched by sync_rent_schedule, so
+        # this is safe to repeat on every request.
+        from apps.tenants.billing import sync_rent_schedule
+        from apps.tenants.models import Tenant
+
+        open_ended_tenants = Tenant.objects.filter(
+            status=Tenant.Status.ACTIVE, check_out__isnull=True
+        ).select_related("room")
+        if not self.request.user.is_super_admin:
+            open_ended_tenants = open_ended_tenants.filter(room__property_id=self.request.user.property_id)
+        for tenant in open_ended_tenants:
+            sync_rent_schedule(tenant)
+
         qs = Payment.objects.select_related(
             "tenant", "tenant__room", "tenant__room__property"
         ).prefetch_related("transactions")

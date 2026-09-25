@@ -3,11 +3,36 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
+from apps.brokers.models import Broker
+from apps.common.money import round_money
 from apps.properties.serializers import PropertyLiteSerializer
 from apps.rooms.models import Room
-from apps.rooms.serializers import YearMonthField
+from apps.rooms.serializers import RoomTypeSerializer, YearMonthField
 
-from .models import Tenant, TenantDiscountPeriod, TenantDocument
+from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile, normalize_phone
+
+
+class TenantProfileSearchSerializer(serializers.ModelSerializer):
+    """Typeahead result row - just enough to show a match and autofill a booking form."""
+
+    stay_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TenantProfile
+        fields = [
+            "id",
+            "full_name",
+            "phone",
+            "email",
+            "id_type",
+            "id_number",
+            "stay_count",
+            "is_blacklisted",
+            "blacklisted_reason",
+        ]
+
+    def get_stay_count(self, obj):
+        return obj.tenancies.count()
 
 
 class TenantDiscountPeriodSerializer(serializers.ModelSerializer):
@@ -24,16 +49,33 @@ class TenantRoomLiteSerializer(serializers.ModelSerializer):
     """Nested room context shown inside a Tenant payload."""
 
     property = PropertyLiteSerializer(read_only=True)
+    # Nested {id, name} instead of the bare FK id, so the UI can show the
+    # room type's name ("Studio", "2 Bedroom"...) in the tenant modals.
+    room_type = RoomTypeSerializer(read_only=True)
 
     class Meta:
         model = Room
         fields = ["id", "number", "floor", "room_type", "rent", "rent_term", "property"]
 
 
+class TenantProfileLiteSerializer(serializers.ModelSerializer):
+    """Identifies the person behind a tenancy, and how many stays they've had."""
+
+    stay_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TenantProfile
+        fields = ["id", "full_name", "phone", "stay_count", "is_blacklisted", "blacklisted_reason"]
+
+    def get_stay_count(self, obj):
+        return obj.tenancies.count()
+
+
 class BaseTenantSerializer(serializers.ModelSerializer):
     """Fields common to both the full and staff-restricted read serializers."""
 
     room = TenantRoomLiteSerializer(read_only=True)
+    profile = TenantProfileLiteSerializer(read_only=True)
     documents = serializers.SerializerMethodField()
     stay_days = serializers.SerializerMethodField()
     days_until_checkout = serializers.SerializerMethodField()
@@ -65,13 +107,18 @@ class BaseTenantSerializer(serializers.ModelSerializer):
         count = 0
         for p in obj.payments.all():
             collected = sum((t.amount for t in p.transactions.all()), Decimal("0"))
-            bal = p.amount - collected
+            # Whole-number balance (see common.money.round_money) - same
+            # rule as Payment.balance, so a leftover of a few fils never
+            # counts as an unpaid invoice / blocks check-out.
+            bal = round_money(p.amount - collected)
             if bal > 0:
                 balance += bal
                 count += 1
         return {"balance": balance, "count": count}
 
     def get_days_until_checkout(self, obj):
+        if not obj.check_out:
+            return None
         return (obj.check_out - datetime.date.today()).days
 
 
@@ -87,6 +134,7 @@ class TenantSerializer(BaseTenantSerializer):
         fields = [
             "id",
             "room",
+            "profile",
             "full_name",
             "phone",
             "email",
@@ -99,6 +147,7 @@ class TenantSerializer(BaseTenantSerializer):
             "listed_rent",
             "rent_discount",
             "broker_name",
+            "broker_is_staff",
             "status",
             "documents",
             "discount_periods",
@@ -127,12 +176,14 @@ class TenantStaffSerializer(BaseTenantSerializer):
         fields = [
             "id",
             "room",
+            "profile",
             "full_name",
             "phone",
             "email",
             "check_in",
             "check_out",
             "broker_name",
+            "broker_is_staff",
             "status",
             "documents",
             "stay_days",
@@ -156,6 +207,10 @@ class TenantWriteSerializer(serializers.ModelSerializer):
 
     documents = serializers.ListField(child=serializers.CharField(max_length=100), required=False)
     discount_periods = TenantDiscountPeriodSerializer(many=True, required=False)
+    # Not a real model field any more (Tenant.broker is a FK to brokers.Broker) -
+    # declared explicitly so it stays writable; resolved to a Broker row in
+    # create()/update() via Broker.get_or_create_by_name().
+    broker_name = serializers.CharField(max_length=200, required=False, allow_blank=True)
 
     class Meta:
         model = Tenant
@@ -176,6 +231,17 @@ class TenantWriteSerializer(serializers.ModelSerializer):
             "discount_periods",
         ]
         read_only_fields = ["id"]
+        # Check-out is optional: it isn't collected on the create form and
+        # is added later via Edit. Explicit here so the contract is obvious.
+        extra_kwargs = {"check_out": {"required": False, "allow_null": True}}
+
+    # The app works in whole dirhams (the UI rounds every amount), so
+    # money entered here is stored as a whole number too.
+    def validate_advance_amount(self, value):
+        return round_money(value)
+
+    def validate_agreed_rent(self, value):
+        return round_money(value)
 
     def validate(self, attrs):
         check_in = attrs.get("check_in", getattr(self.instance, "check_in", None))
@@ -210,12 +276,43 @@ class TenantWriteSerializer(serializers.ModelSerializer):
             if request.user.property_id != room.property_id:
                 raise serializers.ValidationError({"room": "You may only book rooms in your own property."})
 
+        # Blacklist only blocks *new* bookings - editing an existing
+        # tenancy (e.g. one already active before the person was
+        # blacklisted) is untouched by this check.
+        phone = attrs.get("phone")
+        if self.instance is None and phone:
+            blacklisted = TenantProfile.objects.filter(
+                phone_key=normalize_phone(phone), is_blacklisted=True
+            ).first()
+            if blacklisted:
+                reason = f" ({blacklisted.blacklisted_reason})" if blacklisted.blacklisted_reason else ""
+                raise serializers.ValidationError(
+                    {
+                        "phone": (
+                            f"{blacklisted.full_name or 'This tenant'} is blacklisted and cannot be booked"
+                            f"{reason}."
+                        )
+                    }
+                )
+
         return attrs
 
     def create(self, validated_data):
         documents = validated_data.pop("documents", [])
         discount_periods = validated_data.pop("discount_periods", [])
         validated_data["status"] = Tenant.Status.PENDING_APPROVAL
+        # Resolves (or creates) the Broker row for whatever name was typed -
+        # this is the one place a new broker gets persisted from a booking.
+        validated_data["broker"] = Broker.get_or_create_by_name(validated_data.pop("broker_name", ""))
+        # Same phone -> same person: reuse their TenantProfile instead of
+        # creating a new, disconnected one for every booking.
+        validated_data["profile"] = TenantProfile.get_or_create_for_phone(
+            phone=validated_data.get("phone", ""),
+            full_name=validated_data.get("full_name", ""),
+            email=validated_data.get("email", ""),
+            id_type=validated_data.get("id_type", ""),
+            id_number=validated_data.get("id_number", ""),
+        )
         tenant = Tenant.objects.create(**validated_data)
         self._sync_documents(tenant, documents)
         self._sync_discount_periods(tenant, discount_periods)
@@ -227,6 +324,12 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         # Status transitions only happen via approve/reject/check_out actions.
         validated_data.pop("status", None)
 
+        # broker_name may or may not be part of this edit; only re-resolve
+        # it when it actually is, so an edit that doesn't touch the broker
+        # field never disturbs the Broker already on record.
+        if "broker_name" in validated_data:
+            validated_data["broker"] = Broker.get_or_create_by_name(validated_data.pop("broker_name"))
+
         # Snapshot the billing-relevant fields *before* they're overwritten,
         # so we can tell afterwards whether the rent schedule actually needs
         # rebuilding (user guide s8, "Changing dates later - extensions &
@@ -237,6 +340,18 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         old_check_in = instance.check_in
         old_check_out = instance.check_out
         old_agreed_rent = instance.agreed_rent
+
+        # If the phone number changed, re-resolve which person this
+        # tenancy belongs to (same rule as create()).
+        new_phone = validated_data.get("phone")
+        if new_phone is not None and new_phone != instance.phone:
+            validated_data["profile"] = TenantProfile.get_or_create_for_phone(
+                phone=new_phone,
+                full_name=validated_data.get("full_name", instance.full_name),
+                email=validated_data.get("email", instance.email),
+                id_type=validated_data.get("id_type", instance.id_type),
+                id_number=validated_data.get("id_number", instance.id_number),
+            )
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
@@ -255,7 +370,10 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         )
         # Only an already-approved (ACTIVE) tenancy has a rent schedule to
         # rebuild - a still-pending booking gets its schedule generated for
-        # the first time on approve(), not here.
+        # the first time on approve(), not here. This is also the path that
+        # generates the schedule for a booking that was approved *without*
+        # a check-out date: adding the date via Edit flips check_out from
+        # None to a value, which counts as a billing change.
         if billing_changed and instance.status == Tenant.Status.ACTIVE:
             from .billing import sync_rent_schedule
 

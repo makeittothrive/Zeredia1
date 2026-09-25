@@ -4,6 +4,7 @@ from django.db import models
 from django.db.models import Sum
 
 from apps.common.models import TimeStampedModel
+from apps.common.money import round_money
 
 
 class PaymentMethod(models.TextChoices):
@@ -60,12 +61,17 @@ class Payment(TimeStampedModel):
 
     @property
     def balance(self):
-        return self.amount - self.collected_amount
+        """
+        Remaining amount as a whole number (see common.money.round_money):
+        a leftover of 0.33 is not a debt, so it can't leave an invoice
+        "unpaid" or block check-out - matches what the UI displays.
+        """
+        return round_money(self.amount - self.collected_amount)
 
     @property
     def computed_status(self):
         collected = self.collected_amount
-        if collected >= self.amount:
+        if round_money(self.amount - collected) <= 0:
             return "paid"
         if collected > 0:
             return "partial"

@@ -2,16 +2,27 @@ import datetime
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.common.money import round_money
 from apps.common.permissions import IsSuperAdmin
 
-from .models import Tenant
-from .serializers import TenantSerializer, TenantStaffSerializer, TenantWriteSerializer
+from .history import (
+    HistoryPagination,
+    TenantHistoryFilter,
+    TenantHistorySerializer,
+    TenantHistoryStaffSerializer,
+    history_financial_extras,
+    left_on_expression,
+)
+from .models import Tenant, TenantProfile
+from .serializers import TenantProfileSearchSerializer, TenantSerializer, TenantStaffSerializer, TenantWriteSerializer
 
 
 class TenantViewSet(viewsets.ModelViewSet):
@@ -30,27 +41,42 @@ class TenantViewSet(viewsets.ModelViewSet):
     """
 
     filterset_fields = ["room", "room__property", "status", "id_type"]
-    search_fields = ["full_name", "phone", "email", "broker_name"]
+    search_fields = ["full_name", "phone", "email", "broker__name"]
     ordering_fields = ["check_in", "check_out", "created_at"]
 
     def get_queryset(self):
         qs = Tenant.objects.select_related(
-            "room", "room__property", "room__property__group", "room__property__property_type"
+            "room", "room__room_type", "room__property", "room__property__group", "room__property__property_type",
+            "profile",
         ).prefetch_related(
             "documents",
             "discount_periods",
+            # Backs TenantProfileLiteSerializer.get_stay_count() so it
+            # doesn't fire one extra query per tenant in a list response.
+            "profile__tenancies",
             # Backs BaseTenantSerializer.get_outstanding() (the check-out
             # "OUTSTANDING BALANCE" warning, user guide s9) - prefetching
             # both hops means it reads transactions in Python instead of
             # firing a `.transactions.aggregate()` query per payment.
             "payments__transactions",
         )
+        if self.action in ("history", "history_detail"):
+            # History page: past tenancies only, newest departure first.
+            # `left_on` is annotated here so the list, its date filters and
+            # the serializers all share one definition of "when they left".
+            qs = (
+                qs.filter(status=Tenant.Status.CHECKED_OUT)
+                .annotate(left_on=left_on_expression())
+                .order_by("-left_on", "-check_in", "-created_at")
+            )
         user = self.request.user
         if user.is_super_admin:
             return qs
         return qs.filter(room__property_id=user.property_id) if user.property_id else qs.none()
 
     def get_serializer_class(self):
+        if self.action in ("history", "history_detail"):
+            return TenantHistorySerializer if self.request.user.is_super_admin else TenantHistoryStaffSerializer
         if self.action in ("list", "retrieve", "to_be_vacated"):
             return TenantSerializer if self.request.user.is_super_admin else TenantStaffSerializer
         return TenantWriteSerializer
@@ -62,9 +88,27 @@ class TenantViewSet(viewsets.ModelViewSet):
         # tenants, and check_out()'s self.get_object() runs through that
         # same scoping, so a staff request against another property's
         # tenant 404s rather than needing a separate check here.
-        if self.action in ("update", "partial_update", "destroy", "approve", "reject"):
+        if self.action in ("update", "partial_update", "destroy", "approve", "reject", "blacklist", "unblacklist"):
             return [IsAuthenticated(), IsSuperAdmin()]
         return [IsAuthenticated()]
+
+    @action(detail=False, methods=["get"], url_path="search-profiles")
+    def search_profiles(self, request):
+        """
+        Typeahead lookup for the booking form's "existing tenant" search
+        (frontend AddTenantModal/EditTenantModal): matches TenantProfile
+        by name or phone so a returning tenant can be selected and have
+        their name/phone/email/ID autofilled instead of re-typed.
+        ?q= is required and must be at least 2 characters; returns at
+        most 10 matches, most-recently-updated first.
+        """
+        q = (request.query_params.get("q") or "").strip()
+        if len(q) < 2:
+            return Response([])
+        qs = TenantProfile.objects.filter(Q(full_name__icontains=q) | Q(phone__icontains=q)).order_by(
+            "-updated_at"
+        )[:10]
+        return Response(TenantProfileSearchSerializer(qs, many=True).data)
 
     @action(detail=False, methods=["post"], url_path="rent-plan-preview")
     def rent_plan_preview(self, request):
@@ -105,16 +149,16 @@ class TenantViewSet(viewsets.ModelViewSet):
         check_out_raw = request.data.get("check_out")
         agreed_rent_raw = request.data.get("agreed_rent")
 
-        if not check_in_raw or not check_out_raw:
-            raise ValidationError({"detail": "check_in and check_out are both required."})
+        if not check_in_raw:
+            raise ValidationError({"detail": "check_in is required."})
 
         try:
             check_in = datetime.date.fromisoformat(str(check_in_raw))
-            check_out = datetime.date.fromisoformat(str(check_out_raw))
+            check_out = datetime.date.fromisoformat(str(check_out_raw)) if check_out_raw else None
         except ValueError:
             raise ValidationError({"detail": "check_in/check_out must be 'YYYY-MM-DD' dates."})
 
-        if check_out < check_in:
+        if check_out and check_out < check_in:
             raise ValidationError({"detail": "Check-out date must not be before check-in."})
 
         try:
@@ -136,10 +180,13 @@ class TenantViewSet(viewsets.ModelViewSet):
                 {"from_month": from_month, "to_month": to_month, "discounted_rent": discounted_rent}
             )
 
+        # No check-out date -> no schedule (mirrors approve(): the schedule
+        # is generated later, once a check-out date is added via Edit).
         periods = generate_rent_periods(check_in, check_out, agreed_rent, discount_periods, rent_term=rent_term)
 
         return Response(
             {
+                "schedule_pending": check_out is None,
                 "periods": [
                     {
                         "period_start": p.period_start.isoformat(),
@@ -161,7 +208,18 @@ class TenantViewSet(viewsets.ModelViewSet):
         """Approves a pending booking, activates it, and generates the Advance
         invoice (if any) plus the full automated rent schedule - every month,
         prorated final period, correct due dates, discount schedule applied -
-        via billing.sync_rent_schedule() (user guide s8)."""
+        via billing.sync_rent_schedule() (user guide s8).
+
+        Check-out is optional. If the booking has no check-out date yet, it
+        is still approved, the advance invoice is still created, and the
+        rent schedule is still generated - open-ended, billed in arrears up
+        through today (see billing.sync_rent_schedule) instead of up
+        through a check-out date. That schedule is kept caught up going
+        forward by PaymentViewSet.get_queryset(), which re-syncs any
+        active, open-ended tenant's schedule on every receivables read, so
+        newly-elapsed months get billed automatically without needing a
+        manual Edit.
+        """
         tenant = self.get_object()
         if tenant.status != Tenant.Status.PENDING_APPROVAL:
             raise ValidationError({"detail": "Only pending bookings can be approved."})
@@ -183,17 +241,20 @@ class TenantViewSet(viewsets.ModelViewSet):
             tenant.status = Tenant.Status.ACTIVE
             tenant.save(update_fields=["status", "updated_at"])
 
-            if tenant.advance_amount and tenant.advance_amount > 0:
+            advance = round_money(tenant.advance_amount or 0)
+            if advance > 0:
                 Payment.objects.create(
                     tenant=tenant,
                     type=Payment.Type.ADVANCE,
-                    amount=tenant.advance_amount,
+                    amount=advance,
                     due_date=tenant.check_in,
                     period_label="Advance Payment",
                 )
 
             # Builds the *entire* rent schedule for the tenancy (not just a
-            # single "First Period" invoice) - see billing.py.
+            # single "First Period" invoice) - see billing.py. Runs
+            # regardless of whether a check-out date is set - open-ended
+            # tenancies are billed in arrears up through today instead.
             sync_rent_schedule(tenant)
 
         serializer = TenantSerializer(tenant, context=self.get_serializer_context())
@@ -215,12 +276,73 @@ class TenantViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="check-out")
     def check_out(self, request, pk=None):
-        """Marks an active tenancy as checked out. Room.effective_status updates automatically."""
+        """Marks an active tenancy as checked out. Room.effective_status updates automatically.
+
+        Refused (400) while the tenant has any unpaid invoice."""
         tenant = self.get_object()
         if tenant.status != Tenant.Status.ACTIVE:
             raise ValidationError({"detail": "Only active tenancies can be checked out."})
+
+        # Block check-out while any invoice (rent or advance) is unpaid.
+        # Same definition of "outstanding" the UI warning uses (see
+        # BaseTenantSerializer.get_outstanding). Enforced here so it can't
+        # be bypassed from the frontend.
+        outstanding = self.get_serializer(tenant).data["outstanding"]
+        if outstanding["count"] > 0:
+            n = outstanding["count"]
+            raise ValidationError(
+                {
+                    "detail": (
+                        f"Cannot check out: {tenant.full_name} still owes AED {outstanding['balance']} "
+                        f"across {n} unpaid invoice{'' if n == 1 else 's'}. "
+                        "Clear all outstanding invoices in Receivables first."
+                    )
+                }
+            )
+
         tenant.status = Tenant.Status.CHECKED_OUT
         tenant.save(update_fields=["status", "updated_at"])
+        serializer = self.get_serializer(tenant)
+        return Response(serializer.data)
+
+    @action(detail=True, methods=["post"])
+    def blacklist(self, request, pk=None):
+        """
+        Blacklists the person behind this tenancy (their TenantProfile,
+        matched across every stay by phone number - see TenantProfile),
+        so no new booking can be created for their phone number going
+        forward (TenantWriteSerializer.validate). Does NOT touch this or
+        any other existing tenancy of theirs - an already-active stay is
+        left to run its course; only future bookings are blocked.
+        Optional body: {"reason": "..."}.
+        """
+        tenant = self.get_object()
+        profile = tenant.profile
+        if profile is None:
+            raise ValidationError({"detail": "This tenant has no linked profile to blacklist."})
+
+        reason = (request.data.get("reason") or "").strip()
+        profile.is_blacklisted = True
+        profile.blacklisted_reason = reason
+        profile.blacklisted_at = timezone.now()
+        profile.save(update_fields=["is_blacklisted", "blacklisted_reason", "blacklisted_at", "updated_at"])
+
+        serializer = self.get_serializer(tenant)
+        return Response(serializer.data)
+
+    @action(detail=True, methods=["post"], url_path="unblacklist")
+    def unblacklist(self, request, pk=None):
+        """Reverses blacklist(): the person can be booked again."""
+        tenant = self.get_object()
+        profile = tenant.profile
+        if profile is None:
+            raise ValidationError({"detail": "This tenant has no linked profile."})
+
+        profile.is_blacklisted = False
+        profile.blacklisted_reason = ""
+        profile.blacklisted_at = None
+        profile.save(update_fields=["is_blacklisted", "blacklisted_reason", "blacklisted_at", "updated_at"])
+
         serializer = self.get_serializer(tenant)
         return Response(serializer.data)
 
@@ -251,3 +373,44 @@ class TenantViewSet(viewsets.ModelViewSet):
         serializer_cls = TenantSerializer if request.user.is_super_admin else TenantStaffSerializer
         serializer = serializer_cls(qs, many=True, context=self.get_serializer_context())
         return Response({"count": qs.count(), "results": serializer.data})
+
+    @action(detail=False, methods=["get"])
+    def history(self, request):
+        """
+        Every past (checked-out) tenancy - powers the frontend's "History"
+        page. Paginated: {count, page, page_size, total_pages, results}.
+        Filters: see history.TenantHistoryFilter. Staff only ever see their
+        own property's tenancies (get_queryset) and the restricted fields.
+
+        Rejected bookings are also stored as status=checked_out (see
+        reject()), but they never had an invoice raised - invoices are
+        created on approval - so requiring at least one Payment keeps them
+        out of the history. (Edge case: an approved tenancy that ended
+        before any invoice was raised is hidden too.)
+        """
+        from apps.receivables.models import Payment
+
+        qs = self.get_queryset().filter(Exists(Payment.objects.filter(tenant=OuterRef("pk"))))
+
+        filterset = TenantHistoryFilter(request.query_params, queryset=qs, request=request)
+        if not filterset.is_valid():
+            raise ValidationError({field: [str(e) for e in errs] for field, errs in filterset.errors.items()})
+
+        paginator = HistoryPagination()
+        page = paginator.paginate_queryset(filterset.qs, request, view=self)
+        serializer = self.get_serializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    @action(detail=True, methods=["get"], url_path="history-detail")
+    def history_detail(self, request, pk=None):
+        """
+        Full record for the History modal: everything on the tenancy plus,
+        for super_admin, the invoice/collection ledger, totals and broker
+        commission. (Staff get the same restricted fields as elsewhere.)
+        404s for tenancies that aren't checked out.
+        """
+        tenant = self.get_object()
+        data = dict(self.get_serializer(tenant).data)
+        if request.user.is_super_admin:
+            data.update(history_financial_extras(tenant))
+        return Response(data)

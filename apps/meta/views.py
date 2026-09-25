@@ -3,6 +3,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.models import User
+from apps.brokers.models import Broker
 from apps.expenses.models import ExpenseCategory
 from apps.expenses.serializers import ExpenseCategorySerializer
 from apps.properties.models import PropertyGroup, PropertyType
@@ -59,6 +60,23 @@ class MetaView(APIView):
                 {"id": "overdue", "label": "Overdue"},
             ],
             "userRoles": _choices(User.Roles),
+            # Real rows now (apps.brokers.models.Broker) - every name typed
+            # on a booking, plus every staff member flagged as a broker,
+            # both created/kept in sync automatically. See Broker.
+            # `propertyId` is the staff-broker's assigned property (via
+            # Broker.user.property - a staff user is scoped to exactly one
+            # property, see accounts.User) - null for outside/free-text
+            # brokers, which aren't tied to any property. The frontend uses
+            # this to only offer a staff broker on a booking for their own
+            # property, while outside brokers stay offered everywhere.
+            "brokers": [
+                {
+                    "name": b.name,
+                    "isStaff": b.is_staff,
+                    "propertyId": b.user.property_id if b.is_staff and b.user_id else None,
+                }
+                for b in Broker.objects.select_related("user").all().order_by("name")
+            ],
             # Free-text fields with no fixed choices - surfaced as the
             # distinct values already in use, so the frontend gets
             # sensible dropdown suggestions without a hardcoded list.

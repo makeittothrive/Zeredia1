@@ -6,7 +6,7 @@ from django.db.models import Sum
 from apps.expenses.models import Expense, ExpenseCategory
 from apps.tenants.models import Tenant
 
-from .models import BrokerPayment, BrokerSettings
+from .models import Broker, BrokerPayment, BrokerSettings
 
 
 def sync_commission_expense(broker_payment):
@@ -58,6 +58,8 @@ def sync_commission_expense(broker_payment):
 
 def _stay_tier(stay_days):
     """Cosmetic label only - not used in any calculation."""
+    if stay_days is None:
+        return None
     if stay_days >= 365:
         return "Long stay"
     if stay_days >= 90:
@@ -67,38 +69,43 @@ def _stay_tier(stay_days):
 
 def brokers_summary(month=None):
     """
-    Groups every tenant with a broker_name into one row per broker, with
-    a per-tenant commission breakdown - the exact shape the frontend's
-    Brokers page renders.
+    One row per Broker - every row in the table, not just the ones with a
+    booking - with a per-tenant commission breakdown for whichever tenants
+    happen to be theirs. A broker with no tenancies yet still gets a row,
+    just with zeroed totals and an empty tenant list, so the Brokers page
+    always shows the full broker list, not only the "used" ones.
 
-    Commission rules (confirmed with the client):
-    - One global rate (BrokerSettings.get_rate()) applies to every broker.
+    Commission rules (confirmed with the client - see
+    BrokerSettings.rate_for_tenant() for the two-condition logic):
+    - Outside brokers: 10% of the tenant's first month rent (agreed_rent).
+    - Staff brokers: 7.5% if the tenant stays 3 months or more, else 3.5%.
     - Commission is a one-time amount per tenancy: agreed_rent * rate.
     - It becomes "due" on the tenant's check_in date (no recurring
       monthly commission) - `month` (YYYY-MM string) only controls which
       tenants are flagged as due *this* month; it never filters out rows.
     """
-    rate = BrokerSettings.get_rate()
-
     paid_by_tenant = dict(
         BrokerPayment.objects.values("tenant_id").annotate(total=Sum("amount")).values_list("tenant_id", "total")
     )
 
+    brokers = list(Broker.objects.all().order_by("name"))
+
     tenants = (
-        Tenant.objects.exclude(broker_name="")
-        .select_related("room", "room__property")
-        .order_by("broker_name", "-check_in")
+        Tenant.objects.filter(broker_id__in=[b.id for b in brokers])
+        .select_related("room", "room__property", "broker")
+        .order_by("-check_in")
     )
 
-    by_broker = defaultdict(list)
+    by_broker_id = defaultdict(list)
     for tenant in tenants:
+        rate = BrokerSettings.rate_for_tenant(tenant)
         commission = (tenant.agreed_rent * rate).quantize(Decimal("0.01"))
         paid = paid_by_tenant.get(tenant.id, Decimal("0")) or Decimal("0")
         balance = max(commission - paid, Decimal("0"))
         due_date = tenant.check_in
         is_due_this_month = bool(month) and due_date.strftime("%Y-%m") == month
 
-        by_broker[tenant.broker_name].append(
+        by_broker_id[tenant.broker_id].append(
             {
                 "id": tenant.id,
                 "name": tenant.full_name,
@@ -117,13 +124,15 @@ def brokers_summary(month=None):
         )
 
     result = []
-    for broker_name, broker_tenants in by_broker.items():
+    for broker in brokers:
+        broker_tenants = by_broker_id.get(broker.id, [])
         total_commission = sum((t["commission"] for t in broker_tenants), Decimal("0"))
         total_paid = sum((t["paid"] for t in broker_tenants), Decimal("0"))
         total_balance = sum((t["pendingBalance"] for t in broker_tenants), Decimal("0"))
         result.append(
             {
-                "name": broker_name,
+                "name": broker.name,
+                "isStaff": broker.is_staff,
                 "tenantCount": len(broker_tenants),
                 "totalCommission": total_commission,
                 "paid": total_paid,

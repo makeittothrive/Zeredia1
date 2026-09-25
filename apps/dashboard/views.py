@@ -55,6 +55,18 @@ class DashboardSummaryView(APIView):
             properties_qs = properties_qs.filter(id=user.property_id)
             tenants_qs = tenants_qs.filter(room__property_id=user.property_id)
 
+        # Same catch-up as PaymentViewSet.get_queryset(): open-ended
+        # (no check-out date) active tenancies are billed in arrears up
+        # through "today", and there's no cron job in this project to
+        # advance that billing as real time passes - re-syncing here too
+        # means the "This Month's Receivables" figures are correct even
+        # if this is the very first endpoint hit this session (before
+        # Receivables has ever been loaded).
+        from apps.tenants.billing import sync_rent_schedule
+
+        for tenant in tenants_qs.filter(status=Tenant.Status.ACTIVE, check_out__isnull=True):
+            sync_rent_schedule(tenant)
+
         occupancy = room_status_counts(rooms_qs)
 
         by_property = [

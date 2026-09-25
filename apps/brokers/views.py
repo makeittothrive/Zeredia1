@@ -5,19 +5,43 @@ from rest_framework.views import APIView
 
 from apps.common.permissions import IsSuperAdmin
 
-from .models import BrokerPayment
-from .serializers import BrokerPaymentSerializer
+from .models import BrokerPayment, BrokerSettings
+from .serializers import BrokerPaymentSerializer, BrokerSettingsSerializer
 from .services import brokers_summary, sync_commission_expense
+
+
+class BrokerSettingsView(APIView):
+    """
+    GET/PATCH /api/v1/brokers/settings/
+
+    The singleton commission-rate row (BrokerSettings) used by
+    BrokerSettings.rate_for_tenant() - lets a super_admin update the
+    outside/staff commission rates from the Brokers page instead of the
+    Django admin site.
+    """
+
+    permission_classes = [IsAuthenticated, IsSuperAdmin]
+
+    def get(self, request):
+        return Response(BrokerSettingsSerializer(BrokerSettings.get_settings()).data)
+
+    def patch(self, request):
+        settings = BrokerSettings.get_settings()
+        serializer = BrokerSettingsSerializer(settings, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
 
 
 class BrokersSummaryView(APIView):
     """
     GET /api/v1/brokers/summary/?month=YYYY-MM
 
-    One row per broker (grouped from Tenant.broker_name) with their
-    commission totals and a per-tenant breakdown. `month` only controls
-    which tenants are flagged as "due this month" in the response - see
-    services.brokers_summary() for the commission rules.
+    One row per broker (brokers.Broker, grouped via Tenant.broker) with their
+    commission totals and a per-tenant breakdown - every broker in the
+    table is included, even ones with no tenancies yet. `month` only
+    controls which tenants are flagged as "due this month" in the
+    response - see services.brokers_summary() for the commission rules.
     """
 
     permission_classes = [IsAuthenticated, IsSuperAdmin]

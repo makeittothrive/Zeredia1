@@ -1,7 +1,94 @@
+import re
+
 from django.core.exceptions import ValidationError
 from django.db import models
 
 from apps.common.models import TimeStampedModel
+
+
+def normalize_phone(raw):
+    """
+    Strips everything except a leading '+' and digits, so "050 123 4567",
+    "050-123-4567" and "0501234567" all collapse to the same key. This is
+    the identity key TenantProfile matches new bookings against - it is
+    intentionally simple (no country-code reconciliation) so it stays
+    predictable: two numbers that only differ in formatting always match,
+    numbers that differ in digits never do.
+    """
+    if not raw:
+        return ""
+    raw = raw.strip()
+    plus = "+" if raw.startswith("+") else ""
+    return plus + re.sub(r"\D", "", raw)
+
+
+class TenantProfile(TimeStampedModel):
+    """
+    The real-world person, independent of any one stay. A Tenant (tenancy/
+    booking) row is still created per stay, but every booking with the
+    same phone number is linked to one TenantProfile - so re-booking the
+    same person no longer creates an unrelated, disconnected record. This
+    is the row to query for cross-stay reporting (lifetime value, repeat-
+    tenant counts, etc.) via `profile.tenancies.all()`.
+
+    `phone_key` is the normalized (normalize_phone) match key; `phone` is
+    kept as the latest human-entered display value, refreshed whenever a
+    new booking for this person supplies one.
+    """
+
+    full_name = models.CharField(max_length=200)
+    phone = models.CharField(max_length=32)
+    phone_key = models.CharField(max_length=32, unique=True, editable=False)
+    email = models.EmailField(blank=True)
+    id_type = models.CharField(max_length=20, blank=True)
+    id_number = models.CharField(max_length=64, blank=True)
+    is_blacklisted = models.BooleanField(
+        default=False,
+        help_text="Blocks this person from having any new booking created against their phone number.",
+    )
+    blacklisted_reason = models.CharField(max_length=255, blank=True)
+    blacklisted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "tenants_profile"
+        ordering = ["full_name"]
+
+    def save(self, *args, **kwargs):
+        self.phone_key = normalize_phone(self.phone)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.full_name} ({self.phone})"
+
+    @classmethod
+    def get_or_create_for_phone(cls, *, phone, full_name="", email="", id_type="", id_number=""):
+        """
+        Looks up the profile for `phone` (by its normalized key) and, if
+        found, refreshes its display fields with any newly-supplied
+        non-blank values (a later booking's info is assumed to be the
+        freshest). Creates a new profile only when no match exists.
+        """
+        key = normalize_phone(phone)
+        profile = cls.objects.filter(phone_key=key).first() if key else None
+        if profile is None:
+            return cls.objects.create(
+                full_name=full_name, phone=phone, email=email, id_type=id_type, id_number=id_number
+            )
+
+        changed = []
+        for field, value in (
+            ("full_name", full_name),
+            ("phone", phone),
+            ("email", email),
+            ("id_type", id_type),
+            ("id_number", id_number),
+        ):
+            if value and getattr(profile, field) != value:
+                setattr(profile, field, value)
+                changed.append(field)
+        if changed:
+            profile.save(update_fields=changed + ["updated_at", "phone_key"])
+        return profile
 
 
 class Tenant(TimeStampedModel):
@@ -9,6 +96,11 @@ class Tenant(TimeStampedModel):
     A tenancy booking for a Room. Multiple tenants may share one Room
     (e.g. shared/bed-space rooms) - there is no uniqueness constraint on
     `room` alone.
+
+    `profile` links this stay to the one TenantProfile row for this
+    person (matched by phone number - see TenantProfile), so someone who
+    checks out and books again later shares a single person-record across
+    every stay instead of being treated as a new, disconnected tenant.
 
     New tenants are always created with status=PENDING_APPROVAL (enforced
     in the write serializer, not here, so the admin/API can still be used
@@ -33,18 +125,41 @@ class Tenant(TimeStampedModel):
     room = models.ForeignKey(
         "rooms.Room", on_delete=models.PROTECT, related_name="tenants"
     )
+    profile = models.ForeignKey(
+        TenantProfile,
+        on_delete=models.PROTECT,
+        related_name="tenancies",
+        null=True,
+        blank=True,
+        help_text="The person this tenancy belongs to (matched/created by phone number).",
+    )
     full_name = models.CharField(max_length=200)
     phone = models.CharField(max_length=32)
     email = models.EmailField(blank=True)
     id_type = models.CharField(max_length=20, choices=IdType.choices)
     id_number = models.CharField(max_length=64)
     check_in = models.DateField()
-    check_out = models.DateField()
+    check_out = models.DateField(
+        null=True,
+        blank=True,
+        help_text=(
+            "Optional. Not collected when a booking is created - added later via Edit. "
+            "The rent invoice schedule is only generated once this is set."
+        ),
+    )
     advance_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     agreed_rent = models.DecimalField(
         max_digits=10, decimal_places=2, help_text="The negotiated rent - may differ from Room.rent (listed rent)."
     )
-    broker_name = models.CharField(max_length=200, blank=True)
+    broker = models.ForeignKey(
+        "brokers.Broker",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="tenancies",
+        help_text="Resolved from the broker name typed on this booking - see "
+        "Broker.get_or_create_by_name(), called from TenantWriteSerializer.",
+    )
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING_APPROVAL)
 
     class Meta:
@@ -61,6 +176,9 @@ class Tenant(TimeStampedModel):
 
     @property
     def stay_days(self):
+        """Length of stay in days, or None while no check-out date is set."""
+        if not self.check_out:
+            return None
         return (self.check_out - self.check_in).days
 
     @property
@@ -70,6 +188,16 @@ class Tenant(TimeStampedModel):
     @property
     def rent_discount(self):
         return self.room.rent - self.agreed_rent
+
+    @property
+    def broker_name(self):
+        """Read-only convenience accessor - the real data now lives on Tenant.broker (FK)."""
+        return self.broker.name if self.broker_id else ""
+
+    @property
+    def broker_is_staff(self):
+        """Read-only convenience accessor - mirrors Tenant.broker.is_staff."""
+        return self.broker.is_staff if self.broker_id else False
 
 
 class TenantDocument(TimeStampedModel):
