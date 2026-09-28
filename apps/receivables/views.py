@@ -1,3 +1,4 @@
+import datetime
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
@@ -46,6 +47,20 @@ class PaymentViewSet(viewsets.ModelViewSet):
     search_fields = ["tenant__full_name", "period_label"]
     ordering_fields = ["due_date", "amount", "created_at"]
 
+    # sync_rent_schedule() (called from get_queryset(), below) deletes every
+    # currently-unpaid RENT payment for an open-ended tenant and recreates
+    # the schedule from scratch - so any payment id fetched *before* a sync
+    # runs is no longer valid *after* it runs. That's harmless for actions
+    # that return a fresh list (the caller only ever sees the new ids), but
+    # it's destructive for anything that looks up one specific id someone
+    # already has in hand (record-payment, destroy, retrieve, record-by-
+    # room): the very row being acted on can be deleted-and-recreated by
+    # the sync a split second before the lookup runs, so the id the caller
+    # sent 404s ("No Payment matches the given query") even though it was
+    # valid when they fetched it moments earlier. Only the bulk/browse
+    # actions below are safe to sync on.
+    SYNCING_ACTIONS = {"list", "outstanding_by_room"}
+
     def get_permissions(self):
         # Create/record-payment/list/retrieve are open to both roles
         # (staff record rent collected at their own property); delete is
@@ -62,22 +77,49 @@ class PaymentViewSet(viewsets.ModelViewSet):
         # arrears up through "today" (see billing.sync_rent_schedule) -
         # there's no cron/scheduled job in this project to advance that
         # billing as real time passes, so instead it's kept caught up
-        # here, on every receivables read: re-sync any active tenant
-        # (scoped the same way the rest of this queryset is) who has no
-        # check-out date yet, picking up any billing cycle that has
-        # fully elapsed since the last time this ran. Already-paid
+        # here, on every receivables *list* read: re-sync any active
+        # tenant (scoped the same way the rest of this queryset is) who
+        # has no check-out date yet, picking up any billing cycle that
+        # has fully elapsed since the last time this ran. Already-paid
         # periods are always left untouched by sync_rent_schedule, so
-        # this is safe to repeat on every request.
-        from apps.tenants.billing import sync_rent_schedule
-        from apps.tenants.models import Tenant
+        # this is safe to repeat on every list request.
+        #
+        # This must NOT run for actions that look a payment up by id
+        # (record-payment, destroy, retrieve, record-by-room) - see
+        # SYNCING_ACTIONS above - or the sync can delete-and-recreate the
+        # very row the caller is about to act on, out from under it.
+        #
+        # An optional `?bill_through=YYYY-MM-DD` on the list read lets the
+        # caller look (and collect) further ahead than today - e.g. the
+        # Receivables page's "to" date filter, so an admin filtering up to
+        # a future date sees every full calendar month due by then and can
+        # record payment against those months in advance, even though the
+        # tenancy has no check-out date yet. It can only extend the
+        # horizon, never shrink it below the real today - a past or
+        # invalid value is just ignored, so this never hides a period
+        # that has genuinely already come due.
+        if self.action in self.SYNCING_ACTIONS:
+            from apps.tenants.billing import sync_rent_schedule
+            from apps.tenants.models import Tenant
 
-        open_ended_tenants = Tenant.objects.filter(
-            status=Tenant.Status.ACTIVE, check_out__isnull=True
-        ).select_related("room")
-        if not self.request.user.is_super_admin:
-            open_ended_tenants = open_ended_tenants.filter(room__property_id=self.request.user.property_id)
-        for tenant in open_ended_tenants:
-            sync_rent_schedule(tenant)
+            today = datetime.date.today()
+            horizon = today
+            bill_through_param = self.request.query_params.get("bill_through")
+            if bill_through_param:
+                try:
+                    requested = datetime.date.fromisoformat(bill_through_param)
+                except ValueError:
+                    requested = None
+                if requested and requested > horizon:
+                    horizon = requested
+
+            open_ended_tenants = Tenant.objects.filter(
+                status=Tenant.Status.ACTIVE, check_out__isnull=True
+            ).select_related("room")
+            if not self.request.user.is_super_admin:
+                open_ended_tenants = open_ended_tenants.filter(room__property_id=self.request.user.property_id)
+            for tenant in open_ended_tenants:
+                sync_rent_schedule(tenant, today=horizon)
 
         qs = Payment.objects.select_related(
             "tenant", "tenant__room", "tenant__room__property"

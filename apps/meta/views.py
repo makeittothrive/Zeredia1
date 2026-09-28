@@ -60,22 +60,17 @@ class MetaView(APIView):
                 {"id": "overdue", "label": "Overdue"},
             ],
             "userRoles": _choices(User.Roles),
-            # Real rows now (apps.brokers.models.Broker) - every name typed
-            # on a booking, plus every staff member flagged as a broker,
-            # both created/kept in sync automatically. See Broker.
-            # `propertyId` is the staff-broker's assigned property (via
-            # Broker.user.property - a staff user is scoped to exactly one
-            # property, see accounts.User) - null for outside/free-text
-            # brokers, which aren't tied to any property. The frontend uses
-            # this to only offer a staff broker on a booking for their own
-            # property, while outside brokers stay offered everywhere.
+            # Real rows (apps.brokers.models.Broker) - every name typed on a
+            # booking, plus every broker created directly from the Brokers
+            # page's Create Broker modal (name + "Staff Broker" checkbox).
+            # Every broker here is offered on every property's booking -
+            # there's no property-based filtering any more (there used to
+            # be, scoped off a staff account's assigned property via
+            # Broker.user, but BrokerTypeahead on the frontend no longer
+            # applies that restriction).
             "brokers": [
-                {
-                    "name": b.name,
-                    "isStaff": b.is_staff,
-                    "propertyId": b.user.property_id if b.is_staff and b.user_id else None,
-                }
-                for b in Broker.objects.select_related("user").all().order_by("name")
+                {"name": b.name, "isStaff": b.is_staff}
+                for b in Broker.objects.all().order_by("name")
             ],
             # Free-text fields with no fixed choices - surfaced as the
             # distinct values already in use, so the frontend gets

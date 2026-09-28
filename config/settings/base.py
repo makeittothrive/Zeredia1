@@ -56,6 +56,7 @@ INSTALLED_APPS = [
     "apps.reports",
     "apps.meta",
     "apps.brokers",
+    "apps.notifications",
 ]
 
 MIDDLEWARE = [
@@ -199,3 +200,23 @@ SPECTACULAR_SETTINGS = {
     "SERVE_INCLUDE_SCHEMA": False,
     "SWAGGER_UI_SETTINGS": {"persistAuthorization": True},
 }
+
+# --------------------------------------------------------------------------
+# WhatsApp rent reminders (AiSensy)
+# --------------------------------------------------------------------------
+# Master switch - reminders are never sent unless this is explicitly true.
+AISENSY_ENABLED = env.bool("AISENSY_ENABLED", default=False)
+AISENSY_API_URL = env("AISENSY_API_URL", default="https://backend.aisensy.com/campaign/t1/api/v2")
+AISENSY_API_KEY = env("AISENSY_API_KEY", default="")
+# Name of the approved template ("campaign") created in the AiSensy dashboard.
+AISENSY_CAMPAIGN_NAME = env("AISENSY_CAMPAIGN_NAME", default="")
+AISENSY_SOURCE = env("AISENSY_SOURCE", default="zeredia-pms")
+AISENSY_TIMEOUT = env.int("AISENSY_TIMEOUT", default=15)
+
+# Tenants' local-format numbers (e.g. 050...) get this country code prepended.
+WHATSAPP_DEFAULT_COUNTRY_CODE = env("WHATSAPP_DEFAULT_COUNTRY_CODE", default="971")
+WHATSAPP_CURRENCY = env("WHATSAPP_CURRENCY", default="AED")
+WHATSAPP_REMINDER_DAYS_BEFORE = env.int("WHATSAPP_REMINDER_DAYS_BEFORE", default=5)
+# Local hour (0-23, TIME_ZONE) at which the scheduled job starts sending each day.
+WHATSAPP_REMINDER_SEND_HOUR = env.int("WHATSAPP_REMINDER_SEND_HOUR", default=10)
+WHATSAPP_REMINDER_MAX_ATTEMPTS = env.int("WHATSAPP_REMINDER_MAX_ATTEMPTS", default=3)

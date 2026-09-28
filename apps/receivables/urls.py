@@ -1,6 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from .payment_history import PaymentHistoryViewSet
 from .views import (
     CustomIncomeCategoryViewSet,
     CustomIncomeViewSet,
@@ -10,6 +11,7 @@ from .views import (
 
 router = DefaultRouter()
 router.register("payments", PaymentViewSet, basename="payment")
+router.register("payment-history", PaymentHistoryViewSet, basename="payment-history")
 router.register("custom-income/categories", CustomIncomeCategoryViewSet, basename="custom-income-category")
 router.register("custom-income", CustomIncomeViewSet, basename="custom-income")
 

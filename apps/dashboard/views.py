@@ -1,10 +1,12 @@
 import datetime
+from decimal import Decimal
 
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.money import round_money
 from apps.properties.models import Property
 from apps.rooms.models import Room
 from apps.rooms.services import room_status_counts
@@ -179,15 +181,65 @@ class DashboardSummaryView(APIView):
         overdue_payments = [p for p in payments if p.computed_status == "overdue"]
         overdue_amount = sum(p.balance for p in overdue_payments)
 
-        advance_held = sum(
-            p.amount for p in payments if p.type == "advance" and p.tenant.status == Tenant.Status.ACTIVE
-        )
+        # Rent-only, matching the "This Month's Receivables (Rent)" card
+        # title and the frontend's per-property breakdown below it.
+        # Advance/deposit invoices are tracked separately (Advance Held).
+        this_month = [
+            p for p in payments if p.type == "rent" and month_start <= p.due_date < next_month_start
+        ]
 
-        this_month = [p for p in payments if month_start <= p.due_date < next_month_start]
-        this_month_total = sum(p.amount for p in this_month)
-        this_month_collected = sum(p.collected_amount for p in this_month)
+        # Built per property first, then summed for the portfolio row, so the
+        # "By Property" card can never disagree with the overall card: the
+        # overall figures ARE the sum of the property rows. Amounts are
+        # rounded to whole dirhams per property (the same rule the UI uses
+        # to display them, see common.money.round_money) BEFORE subtracting,
+        # so Total - Collected = Outstanding holds exactly on screen instead
+        # of drifting by 1 from independently-rounded decimals
+        # (e.g. 1756.6 -> 1,757, 1635.4 -> 1,635, but 1756.6 - 1635.4 = 121).
+        # `p.transactions.all()` rides the prefetch; `p.collected_amount`
+        # would re-query per payment.
+        by_property_raw = {}
+        for p in this_month:
+            row = by_property_raw.setdefault(
+                str(p.tenant.room.property_id),
+                {"total": Decimal("0"), "collected": Decimal("0"), "unpaid_count": 0},
+            )
+            paid = sum((t.amount for t in p.transactions.all()), Decimal("0"))
+            row["total"] += p.amount
+            row["collected"] += paid
+            if round_money(p.amount - paid) > 0:
+                row["unpaid_count"] += 1
+
+        this_month_by_property = []
+        for property_id, row in by_property_raw.items():
+            total = round_money(row["total"])
+            collected = round_money(row["collected"])
+            this_month_by_property.append(
+                {
+                    "property_id": property_id,
+                    "total": total,
+                    "collected": collected,
+                    "balance": total - collected,
+                    "unpaid_count": row["unpaid_count"],
+                }
+            )
+        this_month_total = sum((r["total"] for r in this_month_by_property), Decimal("0"))
+        this_month_collected = sum((r["collected"] for r in this_month_by_property), Decimal("0"))
+        this_month_unpaid_count = sum(r["unpaid_count"] for r in this_month_by_property)
 
         expenses = list(expenses_qs)
+
+        # Advance Held = deposit cash actually received (PaymentTransactions
+        # on ADVANCE payments) minus deposits already refunded (all-time
+        # Advance Return expenses). Not the tenant's stated advance_amount,
+        # not the invoice's due amount, and not filtered by tenant status -
+        # so a checked-out tenant whose deposit hasn't been refunded yet
+        # still counts as held. Same basis as the Reports page.
+        advance_received = sum(
+            t.amount for p in payments if p.type == "advance" for t in p.transactions.all()
+        )
+        advance_returned_total = sum(e.amount for e in expenses if e.category.is_advance_return)
+        advance_held = advance_received - advance_returned_total
         # Also scoped to the current month, dated by Expense.date, so
         # `net_revenue` never mixes a this-month income figure with an
         # all-time expense figure.
@@ -221,6 +273,8 @@ class DashboardSummaryView(APIView):
                 "total": this_month_total,
                 "collected": this_month_collected,
                 "balance": this_month_total - this_month_collected,
+                "unpaid_count": this_month_unpaid_count,
+                "by_property": this_month_by_property,
             },
         }
 

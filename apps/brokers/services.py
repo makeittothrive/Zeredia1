@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.db.models import Sum
 
+from apps.common.money import round_money
 from apps.expenses.models import Expense, ExpenseCategory
 from apps.tenants.models import Tenant
 
@@ -13,8 +14,8 @@ def sync_commission_expense(broker_payment):
     """
     Creates or updates the auto-generated 'Broker Commission' Expense that
     mirrors this BrokerPayment (user guide s12): recording a commission
-    payment must also book it as an operating cost, against the tenant's
-    property, for that month - so it correctly reduces Net Income and
+    payment must also book it as an operating cost, against the property
+    it is paid from (BrokerPayment.property), for that month - so it correctly reduces Net Income and
     shows up in Expenses/Reports, with no separate entry needed from the
     admin. Called from BrokerPaymentViewSet on create and update.
 
@@ -29,7 +30,13 @@ def sync_commission_expense(broker_payment):
         return
 
     tenant = broker_payment.tenant
-    property_ = tenant.room.property if tenant.room_id else None
+    # Book the expense against the property the admin chose as the payer
+    # (e.g. the head-office property). Legacy payments recorded before that
+    # field existed have none, so they fall back to the tenant's property.
+    if broker_payment.property_id:
+        property_ = broker_payment.property
+    else:
+        property_ = tenant.room.property if tenant.room_id else None
     description = f"Broker commission \u2013 {tenant.full_name}"
 
     if broker_payment.expense_id:
@@ -99,9 +106,11 @@ def brokers_summary(month=None):
     by_broker_id = defaultdict(list)
     for tenant in tenants:
         rate = BrokerSettings.rate_for_tenant(tenant)
-        commission = (tenant.agreed_rent * rate).quantize(Decimal("0.01"))
-        paid = paid_by_tenant.get(tenant.id, Decimal("0")) or Decimal("0")
-        balance = max(commission - paid, Decimal("0"))
+        # Whole-number money (round_money), so the commission, what's paid and
+        # the pending balance are always whole and agree with the payment check.
+        commission = round_money(tenant.agreed_rent * rate)
+        paid = round_money(paid_by_tenant.get(tenant.id, Decimal("0")) or Decimal("0"))
+        balance = max(round_money(commission - paid), Decimal("0"))
         due_date = tenant.check_in
         is_due_this_month = bool(month) and due_date.strftime("%Y-%m") == month
 

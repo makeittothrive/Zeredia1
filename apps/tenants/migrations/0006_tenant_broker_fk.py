@@ -29,7 +29,12 @@ def populate_brokers(apps, schema_editor):
             broker = Broker.objects.create(name=name)
         return broker
 
-    for user in User.objects.filter(is_broker=True):
+    # Safety net: if the column is already gone from the historical state
+    # (e.g. an odd migration order), there are no flagged staff to backfill.
+    has_is_broker = any(f.name == "is_broker" for f in User._meta.get_fields())
+    flagged_users = User.objects.filter(is_broker=True) if has_is_broker else []
+
+    for user in flagged_users:
         # Historical models only carry frozen fields, not the real
         # get_full_name() method, so it's re-derived here the same way
         # AbstractUser.get_full_name() does.

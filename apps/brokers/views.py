@@ -5,9 +5,21 @@ from rest_framework.views import APIView
 
 from apps.common.permissions import IsSuperAdmin
 
-from .models import BrokerPayment, BrokerSettings
-from .serializers import BrokerPaymentSerializer, BrokerSettingsSerializer
+from .models import Broker, BrokerPayment, BrokerSettings
+from .serializers import BrokerPaymentSerializer, BrokerSerializer, BrokerSettingsSerializer
 from .services import brokers_summary, sync_commission_expense
+
+
+class BrokerViewSet(viewsets.ModelViewSet):
+    """
+    /api/v1/brokers/brokers/ - real Broker rows. Backs the Brokers page's
+    "Create Broker" modal (name required, "Staff Broker" checkbox optional -
+    see BrokerSerializer). Super-admin only, matching the rest of this app.
+    """
+
+    queryset = Broker.objects.all().order_by("name")
+    serializer_class = BrokerSerializer
+    permission_classes = [IsAuthenticated, IsSuperAdmin]
 
 
 class BrokerSettingsView(APIView):

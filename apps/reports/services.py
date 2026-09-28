@@ -25,7 +25,6 @@ from apps.properties.models import Property
 from apps.receivables.models import CustomIncome, Payment, PaymentMethod, PaymentTransaction
 from apps.rooms.models import Room
 from apps.rooms.services import room_status_counts
-from apps.tenants.models import Tenant
 
 ZERO = Decimal("0.00")
 
@@ -51,6 +50,24 @@ def _expense_share_for_property(expenses, property_id, active_property_count):
     """
     direct = sum((e.amount for e in expenses if e.property_id == property_id), ZERO)
     common_total = sum((e.amount for e in expenses if e.category.splits_across_properties), ZERO)
+    if not active_property_count:
+        return direct + common_total
+    return direct + (common_total / active_property_count)
+
+
+def _expense_share_for_property_by_method(expenses, property_id, active_property_count, method):
+    """
+    Same idea as `_expense_share_for_property`, restricted to one payment
+    `method` (cash/bank) - used for the Cash/Bank Received cash-flow
+    figures, which need to net against a property's *share* of a
+    company-wide expense the same way the Expenses/Net figures already
+    do, instead of silently dropping common ("splits_across_properties")
+    expenses entirely because they carry no single property_id.
+    """
+    direct = sum((e.amount for e in expenses if e.property_id == property_id and e.method == method), ZERO)
+    common_total = sum(
+        (e.amount for e in expenses if e.category.splits_across_properties and e.method == method), ZERO
+    )
     if not active_property_count:
         return direct + common_total
     return direct + (common_total / active_property_count)
@@ -200,12 +217,21 @@ def build_range_report(*, user, date_from, date_to, property_=None):
     # so the two never diverge again.
     advance_returns_total = sum((e.amount for e in advance_return if e.property_id in my_property_ids), ZERO)
 
-    advance_held = (
-        Tenant.objects.filter(room__property_id__in=my_property_ids, status=Tenant.Status.ACTIVE).aggregate(
-            total=Sum("advance_amount")
-        )["total"]
+    # Advance Held = actual advance cash collected (PaymentTransactions
+    # against ADVANCE-type Payments), minus advance already refunded -
+    # not a tenant's stated `advance_amount` field, and not filtered by
+    # tenant status. Using real transactions (like rent's `_income_in_range`
+    # already does) means a checked-out tenant whose deposit hasn't been
+    # refunded yet still counts as held, instead of silently dropping out
+    # the moment they check out (see user guide s2/s4).
+    advance_received = (
+        PaymentTransaction.objects.filter(
+            payment__type=Payment.Type.ADVANCE,
+            payment__tenant__room__property_id__in=my_property_ids,
+        ).aggregate(total=Sum("amount"))["total"]
         or ZERO
     )
+    advance_held = advance_received - advance_returns_total
 
     # --- Date-range figures (mirrors the "Date Range Filter" panel) ---
     rent_income_range = _income_in_range(rent_transactions, date_from, date_to)
@@ -225,10 +251,31 @@ def build_range_report(*, user, date_from, date_to, property_=None):
         ZERO,
     )
     # Cash Flow figures still net against every outflow, including advance
-    # returns - a refund really did leave the cash drawer/bank this period.
-    direct_period_expenses = [e for e in in_range_expenses if e.property_id in my_property_ids]
-    cash_expenses = sum((e.amount for e in direct_period_expenses if e.method == ExpensePaymentMethod.CASH), ZERO)
-    bank_expenses = sum((e.amount for e in direct_period_expenses if e.method == ExpensePaymentMethod.BANK), ZERO)
+    # returns - a refund really did leave the cash drawer/bank this period -
+    # and including each property's share of a company-wide ("Common
+    # Expense") entry, the same way `_expense_share_for_property` already
+    # does for the Expenses/Net figures above. A plain `property_id in
+    # my_property_ids` filter would silently skip common expenses entirely
+    # (they carry property_id=None), understating cash/bank outflow by the
+    # full amount of any shared expense paid in cash or bank.
+    cash_expenses = sum(
+        (
+            _expense_share_for_property_by_method(
+                in_range_expenses, pid, active_property_count, ExpensePaymentMethod.CASH
+            )
+            for pid in my_property_ids
+        ),
+        ZERO,
+    )
+    bank_expenses = sum(
+        (
+            _expense_share_for_property_by_method(
+                in_range_expenses, pid, active_property_count, ExpensePaymentMethod.BANK
+            )
+            for pid in my_property_ids
+        ),
+        ZERO,
+    )
 
     period_payments = list(
         payments_qs.filter(due_date__gte=date_from, due_date__lte=date_to).prefetch_related("transactions")
@@ -249,7 +296,10 @@ def build_range_report(*, user, date_from, date_to, property_=None):
             "bank": p_rent_income_range["bank"] + p_custom_income_range["bank"],
             "total": p_rent_income_range["total"] + p_custom_income_range["total"],
         }
-        p_period_expense = _expense_share_for_property(in_range_expenses, p.id, active_property_count)
+        # Operational expenses only, matching `period_expense_total` above -
+        # a refunded deposit must not reduce a property's reported Net
+        # any more than it reduces the portfolio-level Net Income.
+        p_period_expense = _expense_share_for_property(in_range_operational_expenses, p.id, active_property_count)
         by_property.append(
             {
                 "property_id": p.id,
@@ -287,8 +337,8 @@ def build_range_report(*, user, date_from, date_to, property_=None):
             "advance_returns": advance_returns_total,
         },
         "period": {
-            "cash_received": income_range["cash"] - cash_expenses,
-            "bank_received": income_range["bank"] - bank_expenses,
+            "cash_received": income_range["cash"] ,
+            "bank_received": income_range["bank"] ,
             "total_income": income_range["total"],
             "expenses": period_expense_total,
             "net": income_range["total"] - period_expense_total,

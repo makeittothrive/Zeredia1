@@ -3,20 +3,33 @@ The automated rent-billing engine described in the User Guide, section 8
 ("How rent is scheduled").
 
 Rent is billed on a cycle that matches the room's `rent_term`
-(daily / weekly / monthly), in arrears:
+(daily / weekly / monthly), in arrears, and monthly/weekly cycles are
+anchored to the CALENDAR, not to the check-in date:
 
-- monthly: each period runs from the check-in day-of-month to the same
-  day the next month, due on that day. Month-end dates are handled
-  sensibly (clamped to the last day of a shorter month, then back to
-  the original day once it exists again - e.g. a check-in on the 31st
-  bills on 28/29 Feb, then back to the 31st in March).
-- weekly: each period runs from check-in to check-in + 7 days, due on
-  that day, repeating every 7 days.
-- daily: each period runs from check-in to check-in + 1 day, due on
-  that day, repeating every day.
+- monthly: every regular period runs from the 1st of a calendar month
+  to the 1st of the next, due on that next 1st. If check-in falls
+  mid-month, the very first period is a short one - from the check-in
+  date to the end of that same calendar month - prorated by that
+  month's actual length, still due on the 1st of the following month
+  (e.g. check in Sep 3rd -> first period is Sep 3-30, due Oct 1st).
+  Every period after that is a full calendar month.
+- weekly: identical idea, but anchored to Monday-start weeks instead of
+  months - the first period runs from check-in to the following
+  Monday (prorated by 7 days), due that Monday; every period after
+  that is a full Monday-to-Monday week.
+- daily: unchanged - each period runs from check-in to check-in + 1
+  day, due on that day, repeating every day. A day has no smaller unit
+  to align to, so there is nothing to calendar-align here.
 
-If a stay ends part-way through a cycle, the final period is prorated
-by that cycle's actual length and is due on the check-out date.
+If a stay ends part-way through a monthly/weekly cycle, the final
+period is prorated by that cycle's *full* length (the whole month or
+week, not just the days left in it) and is due on the check-out date -
+except when check-out lands exactly on the last day of that calendar
+unit (e.g. checking out on the 31st of a 31-day month, or on a Sunday
+for a weekly room): the tenant stayed the entire unit, so that period
+is billed in full, same as any other full cycle, due on the normal
+next boundary. Daily periods are never prorated (each is already a
+whole day).
 
 A per-tenant discount schedule (TenantDiscountPeriod) drives billing
 regardless of term: each rent period is charged the discounted rate
@@ -55,18 +68,42 @@ def add_months(d, months):
     return datetime.date(year, month, day)
 
 
-def _cycle_start(check_in, n, rent_term):
-    """
-    Returns the start date of the n-th billing cycle (0-indexed) for the
-    given term. Monthly steps by calendar months (via add_months);
-    weekly/daily step by a fixed number of days, so they never drift
-    around month-end the way calendar-month math would.
-    """
-    if rent_term == DAILY:
-        return check_in + datetime.timedelta(days=n)
+def _unit_start(d, rent_term):
+    """The start of the calendar unit (month, or Monday-anchored week) containing `d`."""
     if rent_term == WEEKLY:
-        return check_in + datetime.timedelta(weeks=n)
-    return add_months(check_in, n)
+        return d - datetime.timedelta(days=d.weekday())  # Monday = 0
+    return datetime.date(d.year, d.month, 1)
+
+
+def _next_unit_start(unit_start_date, rent_term):
+    """The start of the calendar unit right after the one starting at `unit_start_date`."""
+    if rent_term == WEEKLY:
+        return unit_start_date + datetime.timedelta(weeks=1)
+    return add_months(unit_start_date, 1)
+
+
+def _unit_length_days(d, rent_term):
+    """Total number of days in the calendar unit (month/week) containing `d`."""
+    start = _unit_start(d, rent_term)
+    return (_next_unit_start(start, rent_term) - start).days
+
+
+def _cycle_boundary(check_in, n, rent_term):
+    """
+    Returns the n-th period boundary (0-indexed) for a calendar-aligned
+    term (monthly/weekly). Boundary 0 is always check_in itself - period
+    0 starts there even when check_in falls mid-month/mid-week, which
+    is the intentional short first period. Every boundary from n=1
+    onward lands exactly on a calendar-unit start (the 1st of a month,
+    or a Monday), so every period after the first is a full calendar
+    month/week and naturally becomes due on the 1st/a Monday.
+    """
+    if n == 0:
+        return check_in
+    first_full_start = _next_unit_start(_unit_start(check_in, rent_term), rent_term)
+    if rent_term == WEEKLY:
+        return first_full_start + datetime.timedelta(weeks=(n - 1))
+    return add_months(first_full_start, n - 1)
 
 
 def _label_for(period_start, period_end, rent_term):
@@ -118,12 +155,20 @@ def generate_rent_periods(check_in, check_out, agreed_rent, discount_periods=(),
     know about room terms yet). Does not include the advance/deposit
     invoice - that is a separate, one-off charge handled by the caller.
 
+    Monthly/weekly periods are calendar-aligned (see module docstring):
+    only the first period (if check_in is mid-month/mid-week) and the
+    last period (if check_out doesn't land on the unit's last day) are
+    ever prorated; everything in between is a full month/week due on
+    the 1st/a Monday. Daily periods are never prorated.
+
     check_out is optional - a tenancy with no check-out date yet is
     open-ended (a month-to-month stay with no known end). For that case
     `bill_through` (normally today's date) stands in as the horizon:
     only fully-elapsed billing cycles up to that date are generated -
     billed in arrears, same as a normal tenancy - and nothing is ever
-    prorated, since the tenancy hasn't actually ended. The
+    prorated for reaching the end of the tenancy, since it hasn't
+    actually ended (a mid-unit first cycle can still be prorated for
+    its short length once it has fully elapsed - see below). The
     still-in-progress current cycle is never billed early. If check_out
     is None and bill_through is also None there is nothing to bill up
     to, so no schedule is generated.
@@ -143,34 +188,89 @@ def generate_rent_periods(check_in, check_out, agreed_rent, discount_periods=(),
     periods = []
     n = 0
     while True:
-        period_start = _cycle_start(check_in, n, rent_term)
+        if rent_term == DAILY:
+            period_start = check_in + datetime.timedelta(days=n)
+            period_end = period_start + datetime.timedelta(days=1)
+        else:
+            period_start = _cycle_boundary(check_in, n, rent_term)
+            period_end = _cycle_boundary(check_in, n + 1, rent_term)
+
         if period_start >= horizon:
             break
-        period_end = _cycle_start(check_in, n + 1, rent_term)
+
         rate, discounted = _rate_for_period(period_start, agreed_rent, discount_periods)
+        # True except for a first period that started mid-month/mid-week -
+        # every other monthly/weekly period is, by construction, a full
+        # calendar unit. Daily periods have no smaller unit to misalign to.
+        start_aligned = rent_term == DAILY or period_start == _unit_start(period_start, rent_term)
 
         if open_ended:
             if period_end > horizon:
                 # This cycle hasn't fully elapsed yet - arrears billing
-                # only charges for a completed cycle, and an open-ended
-                # stay has no end to prorate a partial one against.
+                # only charges for a completed cycle.
                 break
-            due_date = period_end
-            amount = round_money(rate)
-            prorated = False
-        elif period_end <= check_out:
-            # Full cycle, billed in arrears.
-            due_date = period_end
-            amount = round_money(rate)
-            prorated = False
+            if start_aligned:
+                due_date = period_end
+                amount = round_money(rate)
+                prorated = False
+            else:
+                # The first cycle started mid-unit but has now fully
+                # elapsed - bill it for its short/partial unit only,
+                # still due on the normal next boundary.
+                unit_days = _unit_length_days(period_start, rent_term)
+                days_stayed = (period_end - period_start).days
+                amount = round_money(Decimal(rate) * Decimal(days_stayed) / Decimal(unit_days))
+                due_date = period_end
+                prorated = True
+        elif rent_term == DAILY:
+            if period_end <= check_out:
+                due_date = period_end
+                amount = round_money(rate)
+                prorated = False
+            else:
+                cycle_days = (period_end - period_start).days
+                days_stayed = (check_out - period_start).days
+                amount = round_money(Decimal(rate) * Decimal(days_stayed) / Decimal(cycle_days))
+                due_date = check_out
+                prorated = True
+        elif check_out >= period_end:
+            # The stay runs past this whole calendar unit.
+            if start_aligned:
+                # An ordinary full month/week, billed in arrears as usual.
+                due_date = period_end
+                amount = round_money(rate)
+                prorated = False
+            else:
+                # The very first cycle: check-in was mid-unit, so this
+                # slice only ever covers that partial unit, regardless of
+                # how much longer the stay continues past it.
+                unit_days = _unit_length_days(period_start, rent_term)
+                days_stayed = (period_end - period_start).days
+                amount = round_money(Decimal(rate) * Decimal(days_stayed) / Decimal(unit_days))
+                due_date = period_end
+                prorated = True
         else:
-            # Final, partial period - prorate by this cycle's actual length.
-            cycle_days = (period_end - period_start).days
-            days_stayed = (check_out - period_start).days
-            # Whole dirhams, like every other invoice (see common.money).
-            amount = round_money(Decimal(rate) * Decimal(days_stayed) / Decimal(cycle_days))
-            due_date = check_out
-            prorated = True
+            # This is the terminal period - check-out falls inside it.
+            unit_last_day = period_end - datetime.timedelta(days=1)
+            if start_aligned and check_out == unit_last_day:
+                # Check-out lands exactly on the unit's last day (e.g.
+                # the 31st of a 31-day month, or a Sunday for a weekly
+                # room) - the tenant stayed the whole unit, so it's
+                # billed in full like any other complete cycle.
+                due_date = period_end
+                amount = round_money(rate)
+                prorated = False
+            else:
+                # Prorated by the unit's full length, not just the days
+                # left in this period - e.g. a check-in on the 3rd with
+                # a check-out on the 20th of the same month is still
+                # divided by that month's full day count. Settled on the
+                # actual check-out date, which counts as an occupied day.
+                unit_days = _unit_length_days(period_start, rent_term)
+                days_stayed = (check_out - period_start).days + 1
+                amount = round_money(Decimal(rate) * Decimal(days_stayed) / Decimal(unit_days))
+                due_date = check_out
+                prorated = True
 
         label = _label_for(period_start, period_end, rent_term)
         if prorated:
@@ -208,7 +308,10 @@ def sync_rent_schedule(tenant, today=None):
     regenerated for the current dates/rent/discounts/term from scratch.
     New invoices are only created for periods that don't overlap what's
     already been paid, so a tenant is never billed twice for the same
-    period.
+    period. This holds regardless of *which* periods have been paid - a
+    tenant can pay a later month (e.g. September) while an earlier one
+    (e.g. August) is still outstanding, and August is still recreated as
+    due: paying ahead never erases or hides an earlier unpaid period.
 
     check_out is optional. While it is unset, the tenancy is open-ended
     (month-to-month with no known end) and is billed in arrears up
@@ -227,13 +330,10 @@ def sync_rent_schedule(tenant, today=None):
     existing_rent_payments = list(tenant.payments.filter(type=Payment.Type.RENT))
 
     kept_due_dates = set()
-    cutoff = None
     to_delete_ids = []
     for payment in existing_rent_payments:
         if payment.collected_amount > 0:
             kept_due_dates.add(payment.due_date)
-            if cutoff is None or payment.due_date > cutoff:
-                cutoff = payment.due_date
         else:
             to_delete_ids.append(payment.id)
 
@@ -258,7 +358,7 @@ def sync_rent_schedule(tenant, today=None):
             period_label=period.label,
         )
         for period in periods
-        if period.due_date not in kept_due_dates and (cutoff is None or period.due_date > cutoff)
+        if period.due_date not in kept_due_dates
     ]
     if new_payments:
         Payment.objects.bulk_create(new_payments)

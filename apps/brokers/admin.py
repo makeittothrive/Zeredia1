@@ -24,6 +24,6 @@ class BrokerSettingsAdmin(admin.ModelAdmin):
 
 @admin.register(BrokerPayment)
 class BrokerPaymentAdmin(admin.ModelAdmin):
-    list_display = ("tenant", "amount", "date", "method")
-    list_filter = ("method", "date")
+    list_display = ("tenant", "property", "amount", "date", "method")
+    list_filter = ("method", "date", "property")
     search_fields = ("tenant__full_name", "tenant__broker__name")

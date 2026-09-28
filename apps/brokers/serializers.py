@@ -1,6 +1,37 @@
 from rest_framework import serializers
 
-from .models import BrokerPayment, BrokerSettings
+from apps.common.money import round_money
+from apps.properties.models import Property
+
+from .models import Broker, BrokerPayment, BrokerSettings
+
+
+class BrokerSerializer(serializers.ModelSerializer):
+    """
+    Create/list serializer for a real Broker row (apps.brokers.models.Broker),
+    used by the Brokers page's "Create Broker" modal. Name is the only
+    required field; `is_staff` ("Staff Broker") defaults to False and is
+    the commission-rate condition BrokerSettings.rate_for_tenant() checks -
+    it now lives here directly instead of being derived from any staff
+    account.
+    """
+
+    isStaff = serializers.BooleanField(source="is_staff", required=False, default=False)
+
+    class Meta:
+        model = Broker
+        fields = ["id", "name", "isStaff"]
+
+    def validate_name(self, value):
+        value = (value or "").strip()
+        if not value:
+            raise serializers.ValidationError("This field is required.")
+        qs = Broker.objects.filter(name__iexact=value)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A broker with this name already exists.")
+        return value
 
 
 class BrokerSettingsSerializer(serializers.ModelSerializer):
@@ -31,18 +62,35 @@ class BrokerSettingsSerializer(serializers.ModelSerializer):
 class BrokerPaymentSerializer(serializers.ModelSerializer):
     brokerName = serializers.CharField(source="tenant.broker_name", read_only=True)
     tenantName = serializers.CharField(source="tenant.full_name", read_only=True)
+    # The property (e.g. the head-office property) this commission is paid
+    # from - the mirrored expense is booked against it, not the tenant's room.
+    property = serializers.PrimaryKeyRelatedField(queryset=Property.objects.all(), required=False, allow_null=True)
+    propertyName = serializers.CharField(source="property.name", read_only=True, default=None)
 
     class Meta:
         model = BrokerPayment
-        fields = ["id", "tenant", "brokerName", "tenantName", "amount", "date", "method", "created_at"]
+        fields = [
+            "id", "tenant", "brokerName", "tenantName", "property", "propertyName",
+            "amount", "date", "method", "created_at",
+        ]
         read_only_fields = ["id", "created_at"]
 
     def validate_amount(self, value):
+        # Amounts are stored as whole numbers (same rule as rent payments -
+        # see common.money.round_money), so 3003.50 is saved as 3004.
+        value = round_money(value)
         if value <= 0:
             raise serializers.ValidationError("Must be greater than zero.")
         return value
 
     def validate(self, attrs):
+        # A new payment must say which property pays it. On update, omitting
+        # `property` keeps whatever is already set (legacy rows may be null).
+        if self.instance is None and attrs.get("property") is None:
+            raise serializers.ValidationError({"property": "Select the property this commission is paid from."})
+        if "property" in attrs and attrs["property"] is None and self.instance is not None:
+            raise serializers.ValidationError({"property": "This field may not be null."})
+
         # Block over-payment against the tenant's remaining commission
         # balance - mirrors PaymentViewSet.record_payment's balance check.
         tenant = attrs.get("tenant") or getattr(self.instance, "tenant", None)
@@ -53,13 +101,14 @@ class BrokerPaymentSerializer(serializers.ModelSerializer):
             from .models import BrokerSettings
 
             rate = BrokerSettings.rate_for_tenant(tenant)
-            commission = tenant.agreed_rent * rate
+            # Whole-number commission, matching what brokers_summary shows.
+            commission = round_money(tenant.agreed_rent * rate)
             already_paid = tenant.broker_payments.exclude(pk=getattr(self.instance, "pk", None)).aggregate(
                 total=Sum("amount")
             )["total"] or 0
-            remaining = commission - already_paid
+            remaining = round_money(commission - already_paid)
             if amount > remaining:
                 raise serializers.ValidationError(
-                    {"amount": f"Exceeds the remaining commission balance of {remaining:.2f}."}
+                    {"amount": f"Exceeds the remaining commission balance of {remaining:,.0f}."}
                 )
         return attrs

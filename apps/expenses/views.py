@@ -1,10 +1,13 @@
-from django.db.models import Q
+from django.db.models import Q, Sum
 from rest_framework import viewsets
+from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.money import round_money
 from apps.common.permissions import IsSuperAdmin, IsSuperAdminOrReadOnly, ScopedToOwnProperty
+from apps.tenants.models import Tenant
 
 from .models import Expense, ExpenseCategory
 from .serializers import ExpenseCategorySerializer, ExpenseSerializer
@@ -49,6 +52,21 @@ class ExpenseViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated(), IsSuperAdmin()]
         return super().get_permissions()
 
+    @action(
+        detail=False,
+        methods=["get"],
+        url_path="pending-advance-returns",
+        permission_classes=[IsAuthenticated, IsSuperAdmin],
+        filter_backends=[],
+        pagination_class=None,
+    )
+    def pending_advance_returns(self, request):
+        """Tenants (active or checked out) with an advance refund still
+        pending - see `pending_advance_returns()` below. Registered as a
+        router action so it is routed *before* the `<pk>` detail route,
+        which would otherwise swallow this URL and answer "Not found."."""
+        return Response(pending_advance_returns(request))
+
     def get_queryset(self):
         qs = Expense.objects.select_related("property", "category", "tenant")
         user = self.request.user
@@ -79,3 +97,85 @@ class ExpenseSummaryView(APIView):
             property_id = request.user.property_id
         expenses_qs = Expense.objects.select_related("category")
         return Response(expense_breakdown(expenses_qs, property_id=property_id))
+
+
+def pending_advance_returns(request):
+    """
+    Every tenant - active OR checked out - whose deposit refund is still
+    pending, worked out from the money actually recorded, never from the
+    tenant record's stated `advance_amount`:
+
+        pending = advance cash received  (PaymentTransactions on the
+                                          tenant's ADVANCE payments)
+                - advance already refunded (Advance Return expenses
+                                          linked to that tenant)
+
+    Tenants whose refund is already paid in full (pending <= 0), or who never
+    paid an advance, are left out. Amounts are whole dirhams (round_money),
+    the same rule the UI displays. Checked-out tenants are listed first,
+    since theirs is the refund that is actually due.
+    """
+    from apps.receivables.models import Payment, PaymentTransaction
+
+    tenants = Tenant.objects.select_related("room", "room__property")
+    property_id = request.query_params.get("property")
+    if property_id:
+        tenants = tenants.filter(room__property_id=property_id)
+
+    received_by_tenant = {
+        row["payment__tenant_id"]: row["total"]
+        for row in PaymentTransaction.objects.filter(
+            payment__type=Payment.Type.ADVANCE, payment__tenant__in=tenants
+        )
+        .values("payment__tenant_id")
+        .annotate(total=Sum("amount"))
+    }
+    returned_by_tenant = {
+        row["tenant_id"]: row["total"]
+        for row in Expense.objects.filter(category__is_advance_return=True, tenant__in=tenants)
+        .values("tenant_id")
+        .annotate(total=Sum("amount"))
+    }
+
+    rows = []
+    for tenant in tenants:
+        received = round_money(received_by_tenant.get(tenant.id, 0))
+        if received <= 0:
+            continue
+        returned = round_money(returned_by_tenant.get(tenant.id, 0))
+        pending = received - returned
+        if pending <= 0:
+            continue  # refund already paid in full
+        rows.append(
+            {
+                "tenant_id": str(tenant.id),
+                "name": tenant.full_name,
+                "status": tenant.status,
+                "property_id": str(tenant.room.property_id),
+                "property_name": tenant.room.property.name,
+                "room_id": str(tenant.room_id),
+                "room_number": tenant.room.number,
+                "received": received,
+                "returned": returned,
+                "pending": pending,
+            }
+        )
+
+    rows.sort(key=lambda r: (r["status"] != Tenant.Status.CHECKED_OUT, r["name"].lower()))
+    return rows
+
+
+class PendingAdvanceReturnsView(APIView):
+    """
+    GET /api/v1/expenses/pending-advance-returns/?property=<uuid>
+
+    Same data as the `pending-advance-returns` action on ExpenseViewSet
+    (which is what actually serves the URL, so no urls.py change is
+    needed); kept so an explicit `path()` to it, if present, still works.
+    Advance data is admin-only in this app, so super_admin only.
+    """
+
+    permission_classes = [IsAuthenticated, IsSuperAdmin]
+
+    def get(self, request):
+        return Response(pending_advance_returns(request))

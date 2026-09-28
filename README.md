@@ -200,3 +200,24 @@ refund back to the tenancy it belongs to.
 Each module reuses the same `TimeStampedModel` base, the same
 `IsSuperAdminOrReadOnly`/`IsSuperAdmin` permission pattern, and extends
 `/dashboard/summary/` with additional (backward-compatible) keys.
+
+## WhatsApp rent reminders (AiSensy)
+
+`apps/notifications` sends each tenant a WhatsApp reminder **5 days before**
+an unpaid payment's due date.
+
+- **Command:** `python manage.py send_rent_reminders` (`--dry-run` to preview,
+  `--days N` to override, `--scheduled` for the hourly scheduler mode).
+- **Who gets it:** ACTIVE tenants with a payment (rent or advance) due in
+  exactly `WHATSAPP_REMINDER_DAYS_BEFORE` days that is not fully paid. The
+  message carries the *outstanding balance*.
+- **No duplicates:** one `WhatsAppReminder` row per (payment, due date). Failed
+  sends are retried on later runs (max `WHATSAPP_REMINDER_MAX_ATTEMPTS`).
+- **Scheduling:** the `scheduler` service in `docker-compose.yml`, or a cron /
+  platform job running `python manage.py send_rent_reminders --scheduled`
+  hourly.
+- **Config:** the `AISENSY_*` / `WHATSAPP_*` variables in `.env.example`.
+  Reminders stay off until `AISENSY_ENABLED=true`.
+- **Template:** placeholder order is defined in
+  `apps/notifications/services.py::build_template_params`; the request shape
+  is in `apps/notifications/aisensy.py::build_payload`.

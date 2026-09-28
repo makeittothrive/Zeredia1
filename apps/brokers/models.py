@@ -117,24 +117,23 @@ class Broker(TimeStampedModel):
     - Automatically, the first time someone types a new broker name into
       a tenant booking (see get_or_create_by_name(), called from
       tenants.serializers.TenantWriteSerializer).
-    - Automatically, whenever a staff User is saved with is_broker=True
-      (see sync_staff_broker(), called from an accounts.User post_save
-      signal) - so a staff member flagged as a broker always has a
-      matching row here, kept in sync with their current name/flag
-      rather than recomputed at tenant-write time.
+    - Directly, from the "Create Broker" modal on the Brokers page,
+      where a super_admin sets the name and (optionally) the
+      "Staff Broker" checkbox, which maps straight to `is_staff` below.
 
-    `is_staff` and `user` live here (not on Tenant) since they describe
-    the broker, not any one booking - every tenancy referred by the same
-    broker now shares one row via Tenant.broker (FK), instead of each
-    tenancy carrying its own possibly-stale copy of the flag.
+    `is_staff` lives here (not on Tenant, and no longer derived from
+    accounts.User) since it describes the broker, not any one booking -
+    every tenancy referred by the same broker now shares one row via
+    Tenant.broker (FK), instead of each tenancy carrying its own
+    possibly-stale copy of the flag.
     """
 
     name = models.CharField(max_length=200, unique=True)
     is_staff = models.BooleanField(
         default=False,
-        help_text="True when this broker is also a staff member flagged as a broker "
-        "(accounts.User.is_broker), as opposed to an outside/free-text broker. "
-        "Kept in sync automatically from User.is_broker - do not set directly.",
+        help_text="True when this is a staff broker (a commission rate condition, see "
+        "BrokerSettings.rate_for_tenant()) rather than an outside/free-text broker. "
+        "Set directly from the Brokers page's Create Broker modal.",
     )
     user = models.OneToOneField(
         "accounts.User",
@@ -142,8 +141,8 @@ class Broker(TimeStampedModel):
         null=True,
         blank=True,
         related_name="broker_profile",
-        help_text="Set when is_staff=True - the staff account this broker corresponds to. "
-        "Linked/unlinked automatically as that user's is_broker flag changes.",
+        help_text="Optional link to a staff account, if this broker corresponds to one. "
+        "No longer set automatically - accounts.User has no broker flag any more.",
     )
 
     class Meta:
@@ -169,48 +168,6 @@ class Broker(TimeStampedModel):
             return existing
         return cls.objects.create(name=name)
 
-    @classmethod
-    def sync_staff_broker(cls, user):
-        """
-        Keeps this table in sync with a staff User's is_broker flag and
-        display name. Called from accounts' post_save signal on every
-        User save, so it's always up to date rather than being
-        recomputed only when a tenant booking happens to be written.
-
-        - is_broker=True: creates (or claims a matching free-text row
-          for) a Broker linked to this user, with is_staff=True and the
-          name kept current.
-        - is_broker=False: if this user still has a linked Broker,
-          unlinks it and clears is_staff, but leaves the row itself in
-          place - other tenancies may already reference it via FK, and
-          it simply behaves as a normal free-text broker from then on.
-        """
-        broker = cls.objects.filter(user_id=user.pk).first()
-
-        if not user.is_broker:
-            if broker is not None:
-                broker.is_staff = False
-                broker.user = None
-                broker.save(update_fields=["is_staff", "user", "updated_at"])
-            return None
-
-        display_name = (user.get_full_name() or user.username).strip()
-        if not display_name:
-            return broker
-
-        if broker is None:
-            # Claim an existing free-text broker with the same name, if
-            # any, rather than creating a duplicate row.
-            broker = cls.objects.filter(name__iexact=display_name).first()
-        if broker is None:
-            broker = cls(name=display_name)
-
-        broker.name = display_name
-        broker.is_staff = True
-        broker.user = user
-        broker.save()
-        return broker
-
 
 class BrokerPayment(TimeStampedModel):
     """
@@ -230,6 +187,17 @@ class BrokerPayment(TimeStampedModel):
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     date = models.DateField()
     method = models.CharField(max_length=10, choices=PaymentMethod.choices)
+    property = models.ForeignKey(
+        "properties.Property",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="broker_payments",
+        help_text="The property whose books pay this commission (e.g. the head-office property). "
+        "The mirrored 'Broker Commission' Expense is booked against it. Required when recording a "
+        "new payment; only null on legacy rows recorded before this field existed, which fall back "
+        "to the tenant's room's property.",
+    )
     expense = models.OneToOneField(
         "expenses.Expense",
         on_delete=models.CASCADE,

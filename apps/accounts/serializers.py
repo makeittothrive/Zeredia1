@@ -42,7 +42,6 @@ class UserSerializer(serializers.ModelSerializer):
             "phone",
             "role",
             "property",
-            "is_broker",
             "is_active",
             "date_joined",
             "last_login",
@@ -70,7 +69,6 @@ class UserWriteSerializer(serializers.ModelSerializer):
             "phone",
             "role",
             "property",
-            "is_broker",
             "is_active",
         ]
 
