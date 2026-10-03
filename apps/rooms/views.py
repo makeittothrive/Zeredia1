@@ -1,3 +1,4 @@
+from django.db.models import Prefetch
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -38,8 +39,16 @@ class RoomViewSet(viewsets.ModelViewSet):
     ordering_fields = ["rent", "floor", "number", "created_at"]
 
     def get_queryset(self):
+        from apps.tenants.models import Tenant
+
         qs = Room.objects.select_related("property", "property__group").prefetch_related(
-            "assets", "discount_periods"
+            "assets",
+            "discount_periods",
+            Prefetch(
+                "tenants",
+                queryset=Tenant.objects.filter(status=Tenant.Status.ACTIVE),
+                to_attr="active_tenants_prefetched",
+            ),
         )
         user = self.request.user
         if user.is_super_admin:

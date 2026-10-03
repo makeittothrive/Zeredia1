@@ -10,6 +10,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.approval import approval_fields_for
 from apps.common.permissions import IsSuperAdmin, IsSuperAdminOrReadOnly, ScopedToOwnProperty
 
 from .models import CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
@@ -73,8 +74,8 @@ class PaymentViewSet(viewsets.ModelViewSet):
         return super().get_permissions()
 
     def get_queryset(self):
-        # Open-ended (no check-out date) active tenancies are billed in
-        # arrears up through "today" (see billing.sync_rent_schedule) -
+        # Open-ended (no check-out date) active tenancies are billed
+        # up through "today" (monthly rent up front, weekly/daily in arrears) (see billing.sync_rent_schedule) -
         # there's no cron/scheduled job in this project to advance that
         # billing as real time passes, so instead it's kept caught up
         # here, on every receivables *list* read: re-sync any active
@@ -177,7 +178,13 @@ class PaymentViewSet(viewsets.ModelViewSet):
             balance = payment.balance
             if amount > balance:
                 raise ValidationError({"amount": f"Exceeds the remaining balance of {balance}."})
-            PaymentTransaction.objects.create(payment=payment, amount=amount, method=method, date=date)
+            PaymentTransaction.objects.create(
+                payment=payment,
+                amount=amount,
+                method=method,
+                date=date,
+                **approval_fields_for(method, request.data.get("transaction_number", "")),
+            )
 
         payment.refresh_from_db()
         return Response(PaymentSerializer(payment, context=self.get_serializer_context()).data)
@@ -238,7 +245,13 @@ class PaymentViewSet(viewsets.ModelViewSet):
                     raise ValidationError(
                         {"entries": f"Amount for payment {payment_id} exceeds its remaining balance of {balance}."}
                     )
-                PaymentTransaction.objects.create(payment=payment, amount=amount, method=method, date=date)
+                PaymentTransaction.objects.create(
+                    payment=payment,
+                    amount=amount,
+                    method=method,
+                    date=date,
+                    **approval_fields_for(method, request.data.get("transaction_number", "")),
+                )
                 updated_payments.append(payment)
 
         for p in updated_payments:
@@ -299,15 +312,17 @@ class ReceivablesSummaryView(APIView):
 
     def get(self, request):
         payments = Payment.objects.prefetch_related("transactions").all()
-        custom_income = CustomIncome.objects.all()
+        custom_income = CustomIncome.objects.approved()
         if not request.user.is_super_admin:
             payments = payments.filter(tenant__room__property_id=request.user.property_id)
             custom_income = custom_income.filter(
                 Q(property_id=request.user.property_id) | Q(property__isnull=True)
             )
 
-        total_collected = sum(p.collected_amount for p in payments)
-        total_pending_balance = sum(p.balance for p in payments if p.computed_status != "paid")
+        # Accounts only count APPROVED money; pending bank entries wait for reconciliation.
+        total_collected = sum(p.approved_collected_amount for p in payments)
+        # Pending bank payments don't reduce what is owed until an admin approves them.
+        total_pending_balance = sum(p.approved_balance for p in payments if p.approved_balance > 0)
         overdue_payments = [p for p in payments if p.computed_status == "overdue"]
         total_overdue = sum(p.balance for p in overdue_payments)
 

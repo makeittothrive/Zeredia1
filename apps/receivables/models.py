@@ -3,6 +3,7 @@ import datetime
 from django.db import models
 from django.db.models import Sum
 
+from apps.common.approval import ApprovalMixin, ApprovalQuerySet
 from apps.common.models import TimeStampedModel
 from apps.common.money import round_money
 
@@ -40,6 +41,11 @@ class Payment(TimeStampedModel):
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     due_date = models.DateField()
     period_label = models.CharField(max_length=100, help_text="e.g. 'May 2026', 'Advance Payment', 'Nights 1-2'.")
+    period_start = models.DateField(
+        null=True,
+        blank=True,
+        help_text="First day of the rent period this invoice covers (set by the billing engine; empty on older rows).",
+    )
 
     class Meta:
         db_table = "receivables_payment"
@@ -57,7 +63,23 @@ class Payment(TimeStampedModel):
 
     @property
     def collected_amount(self):
+        """Everything recorded against the invoice, pending bank entries included (the tenant HAS paid)."""
         return self.transactions.aggregate(total=Sum("amount"))["total"] or 0
+
+    @property
+    def approved_collected_amount(self):
+        """Only approved money - this is what counts in the accounts."""
+        return self.transactions.approved().aggregate(total=Sum("amount"))["total"] or 0
+
+    @property
+    def pending_amount(self):
+        """Bank money recorded but not yet approved - shown separately, not counted in the accounts."""
+        return self.transactions.pending().aggregate(total=Sum("amount"))["total"] or 0
+
+    @property
+    def approved_balance(self):
+        """Amount still outstanding in the ACCOUNTS: pending bank payments do not reduce it yet."""
+        return round_money(self.amount - self.approved_collected_amount)
 
     @property
     def balance(self):
@@ -78,13 +100,15 @@ class Payment(TimeStampedModel):
         return "overdue" if self.due_date < datetime.date.today() else "pending"
 
 
-class PaymentTransaction(TimeStampedModel):
+class PaymentTransaction(ApprovalMixin, TimeStampedModel):
     """An individual cash/bank collection recorded against a Payment (supports partial payments)."""
 
     payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="transactions")
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     method = models.CharField(max_length=10, choices=PaymentMethod.choices)
     date = models.DateField()
+
+    objects = ApprovalQuerySet.as_manager()
 
     class Meta:
         db_table = "receivables_transaction"
@@ -113,7 +137,7 @@ class CustomIncomeCategory(TimeStampedModel):
         return self.name
 
 
-class CustomIncome(TimeStampedModel):
+class CustomIncome(ApprovalMixin, TimeStampedModel):
     """
     A one-off income entry not tied to a tenancy (e.g. a parking fee, a
     late-payment surcharge, a portfolio-wide pest-control recovery charge).
@@ -133,6 +157,8 @@ class CustomIncome(TimeStampedModel):
     note = models.CharField(max_length=255, blank=True)
     method = models.CharField(max_length=10, choices=PaymentMethod.choices)
     date = models.DateField()
+
+    objects = ApprovalQuerySet.as_manager()
 
     class Meta:
         db_table = "receivables_custom_income"

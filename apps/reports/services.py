@@ -169,7 +169,7 @@ def build_range_report(*, user, date_from, date_to, property_=None):
         "tenant", "tenant__room"
     )
     transactions = list(
-        PaymentTransaction.objects.filter(payment__in=payments_qs).select_related(
+        PaymentTransaction.objects.approved().filter(payment__in=payments_qs).select_related(
             "payment", "payment__tenant", "payment__tenant__room"
         )
     )
@@ -183,17 +183,17 @@ def build_range_report(*, user, date_from, date_to, property_=None):
     # real earnings and belongs on the income side alongside rent.
     rent_transactions = [t for t in transactions if t.payment.type == Payment.Type.RENT]
 
-    custom_income_qs = CustomIncome.objects.filter(property_id__in=my_property_ids).select_related("property")
+    custom_income_qs = CustomIncome.objects.approved().filter(property_id__in=my_property_ids).select_related("property")
     # Company-wide custom income (property=None) is only counted on the
     # unfiltered, whole-portfolio view - a single-property drill-down
     # shouldn't absorb income that isn't attributable to that property.
     if property_ is None and is_super_admin:
-        custom_income_qs = CustomIncome.objects.filter(
+        custom_income_qs = CustomIncome.objects.approved().filter(
             Q(property_id__in=my_property_ids) | Q(property__isnull=True)
         ).select_related("property")
     custom_income = list(custom_income_qs)
 
-    all_expenses = list(Expense.objects.select_related("category").all())
+    all_expenses = list(Expense.objects.approved().select_related("category").all())
     non_advance_return = [e for e in all_expenses if not e.category.is_advance_return]
     advance_return = [e for e in all_expenses if e.category.is_advance_return]
     # Unfiltered - every expense in range, advance returns included. Used
@@ -225,31 +225,46 @@ def build_range_report(*, user, date_from, date_to, property_=None):
     # refunded yet still counts as held, instead of silently dropping out
     # the moment they check out (see user guide s2/s4).
     advance_received = (
-        PaymentTransaction.objects.filter(
+        PaymentTransaction.objects.approved().filter(
             payment__type=Payment.Type.ADVANCE,
             payment__tenant__room__property_id__in=my_property_ids,
         ).aggregate(total=Sum("amount"))["total"]
         or ZERO
     )
-    advance_held = advance_received - advance_returns_total
+    advance_held = advance_received
 
     # --- Date-range figures (mirrors the "Date Range Filter" panel) ---
     rent_income_range = _income_in_range(rent_transactions, date_from, date_to)
     custom_income_range = _custom_income_in_range(custom_income, date_from, date_to)
+    # Advance (security deposit) money actually received in the range is shown
+    # in the same Cash / Bank / Total cards as rent, and advance returns in
+    # Expenses - the panel reflects real money in and out.
+    advance_transactions = [t for t in transactions if t.payment.type == Payment.Type.ADVANCE]
+    advance_in_range = _income_in_range(advance_transactions, date_from, date_to)
+    advance_return_in_range = [e for e in advance_return if date_from <= e.date <= date_to]
+
+    def _returned(pid):
+        return sum((e.amount for e in advance_return_in_range if e.property_id == pid), ZERO)
+
     income_range = {
-        "cash": rent_income_range["cash"] + custom_income_range["cash"],
-        "bank": rent_income_range["bank"] + custom_income_range["bank"],
-        "total": rent_income_range["total"] + custom_income_range["total"],
+        "cash": rent_income_range["cash"] + custom_income_range["cash"] + advance_in_range["cash"],
+        "bank": rent_income_range["bank"] + custom_income_range["bank"] + advance_in_range["bank"],
+        "total": rent_income_range["total"] + custom_income_range["total"] + advance_in_range["total"],
     }
+    # Earnings only (no deposits) - feeds the top "Net Income" card, which is
+    # defined as Revenue - Operating Expenses.
+    earnings_total = rent_income_range["total"] + custom_income_range["total"]
     # Profit & Loss "Total Expenses" / "Net Income" for the range - operating
     # costs only (see in_range_operational_expenses comment above).
-    period_expense_total = sum(
+    operational_expense_total = sum(
         (
             _expense_share_for_property(in_range_operational_expenses, pid, active_property_count)
             for pid in my_property_ids
         ),
         ZERO,
     )
+    # Expenses card = operating costs + deposits refunded in the range.
+    period_expense_total = operational_expense_total + sum((_returned(pid) for pid in my_property_ids), ZERO)
     # Cash Flow figures still net against every outflow, including advance
     # returns - a refund really did leave the cash drawer/bank this period -
     # and including each property's share of a company-wide ("Common
@@ -281,7 +296,7 @@ def build_range_report(*, user, date_from, date_to, property_=None):
         payments_qs.filter(due_date__gte=date_from, due_date__lte=date_to).prefetch_related("transactions")
     )
     receivables_total = sum((p.amount for p in period_payments), ZERO)
-    receivables_collected = sum((p.collected_amount for p in period_payments), ZERO)
+    receivables_collected = sum((p.approved_collected_amount for p in period_payments), ZERO)
 
     # --- Per-property breakdown table (super_admin sees every row; staff sees their single row) ---
     by_property = []
@@ -291,15 +306,20 @@ def build_range_report(*, user, date_from, date_to, property_=None):
         p_custom_income = [ci for ci in custom_income if ci.property_id == p.id]
         p_rent_income_range = _income_in_range(p_rent_transactions, date_from, date_to)
         p_custom_income_range = _custom_income_in_range(p_custom_income, date_from, date_to)
+        p_advance_in_range = _income_in_range(
+            [t for t in advance_transactions if t.property_id == p.id], date_from, date_to
+        )
         p_income_range = {
-            "cash": p_rent_income_range["cash"] + p_custom_income_range["cash"],
-            "bank": p_rent_income_range["bank"] + p_custom_income_range["bank"],
-            "total": p_rent_income_range["total"] + p_custom_income_range["total"],
+            "cash": p_rent_income_range["cash"] + p_custom_income_range["cash"] + p_advance_in_range["cash"],
+            "bank": p_rent_income_range["bank"] + p_custom_income_range["bank"] + p_advance_in_range["bank"],
+            "total": p_rent_income_range["total"] + p_custom_income_range["total"] + p_advance_in_range["total"],
         }
         # Operational expenses only, matching `period_expense_total` above -
         # a refunded deposit must not reduce a property's reported Net
         # any more than it reduces the portfolio-level Net Income.
-        p_period_expense = _expense_share_for_property(in_range_operational_expenses, p.id, active_property_count)
+        p_period_expense = _expense_share_for_property(
+            in_range_operational_expenses, p.id, active_property_count
+        ) + _returned(p.id)
         by_property.append(
             {
                 "property_id": p.id,
@@ -332,7 +352,7 @@ def build_range_report(*, user, date_from, date_to, property_=None):
             # Same figure as `period.net` below (Total Income − operating
             # Total Expenses, for the selected date range) - see comment
             # above where the old all-time calculation used to live.
-            "net_income": income_range["total"] - period_expense_total,
+            "net_income": earnings_total - operational_expense_total,
             "advance_held": advance_held,
             "advance_returns": advance_returns_total,
         },
@@ -382,20 +402,20 @@ def build_monthly_summary(*, user, months, property_=None):
     # Revenue here is rent collected only - advance/deposit collections
     # aren't earnings - plus custom income (user guide s2).
     rent_transactions = list(
-        PaymentTransaction.objects.filter(
+        PaymentTransaction.objects.approved().filter(
             payment__tenant__room__property_id__in=my_property_ids,
             payment__type=Payment.Type.RENT,
             date__gte=earliest,
         ).select_related("payment")
     )
-    custom_income_qs = CustomIncome.objects.filter(property_id__in=my_property_ids, date__gte=earliest)
+    custom_income_qs = CustomIncome.objects.approved().filter(property_id__in=my_property_ids, date__gte=earliest)
     if property_ is None and user.is_super_admin:
-        custom_income_qs = CustomIncome.objects.filter(
+        custom_income_qs = CustomIncome.objects.approved().filter(
             (Q(property_id__in=my_property_ids) | Q(property__isnull=True)) & Q(date__gte=earliest)
         )
     custom_income = list(custom_income_qs)
     expenses = list(
-        Expense.objects.select_related("category").filter(date__gte=earliest)
+        Expense.objects.approved().select_related("category").filter(date__gte=earliest)
     )
 
     monthly = []

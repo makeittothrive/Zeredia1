@@ -38,7 +38,7 @@ def property_net_income(property_):
     from apps.receivables.models import Payment, PaymentTransaction
 
     rent_collected = (
-        PaymentTransaction.objects.filter(
+        PaymentTransaction.objects.approved().filter(
             payment__type=Payment.Type.RENT,
             payment__tenant__room__property_id=property_.id,
         ).aggregate(total=Sum("amount"))["total"]
@@ -46,17 +46,17 @@ def property_net_income(property_):
     )
 
     custom_income = (
-        property_.custom_income_entries.aggregate(total=Sum("amount"))["total"] or ZERO
+        property_.custom_income_entries.approved().aggregate(total=Sum("amount"))["total"] or ZERO
     )
 
     direct_expenses = (
-        Expense.objects.filter(
+        Expense.objects.approved().filter(
             property_id=property_.id, category__is_advance_return=False
         ).aggregate(total=Sum("amount"))["total"]
         or ZERO
     )
     common_expenses = (
-        Expense.objects.filter(
+        Expense.objects.approved().filter(
             category__splits_across_properties=True, category__is_advance_return=False
         ).aggregate(total=Sum("amount"))["total"]
         or ZERO
@@ -66,7 +66,7 @@ def property_net_income(property_):
     operational_expenses = direct_expenses + common_share
 
     advance_returned = (
-        Expense.objects.filter(
+        Expense.objects.approved().filter(
             property_id=property_.id, category__is_advance_return=True
         ).aggregate(total=Sum("amount"))["total"]
         or ZERO

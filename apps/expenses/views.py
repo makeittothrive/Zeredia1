@@ -95,7 +95,8 @@ class ExpenseSummaryView(APIView):
             property_id = request.query_params.get("property")
         else:
             property_id = request.user.property_id
-        expenses_qs = Expense.objects.select_related("category")
+        # Pending bank expenses are not in the accounts until approved.
+        expenses_qs = Expense.objects.approved().select_related("category")
         return Response(expense_breakdown(expenses_qs, property_id=property_id))
 
 
@@ -124,7 +125,7 @@ def pending_advance_returns(request):
 
     received_by_tenant = {
         row["payment__tenant_id"]: row["total"]
-        for row in PaymentTransaction.objects.filter(
+        for row in PaymentTransaction.objects.approved().filter(
             payment__type=Payment.Type.ADVANCE, payment__tenant__in=tenants
         )
         .values("payment__tenant_id")

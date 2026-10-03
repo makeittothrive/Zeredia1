@@ -59,6 +59,9 @@ class TenantViewSet(viewsets.ModelViewSet):
             # both hops means it reads transactions in Python instead of
             # firing a `.transactions.aggregate()` query per payment.
             "payments__transactions",
+            # Backs TenantSerializer.get_advance_returned() (History / Tenants
+            # "Advance Return" column) - one prefetch instead of a query per row.
+            "expense_entries__category",
         )
         if self.action in ("history", "history_detail"):
             # History page: past tenancies only, newest departure first.
@@ -212,7 +215,7 @@ class TenantViewSet(viewsets.ModelViewSet):
 
         Check-out is optional. If the booking has no check-out date yet, it
         is still approved, the advance invoice is still created, and the
-        rent schedule is still generated - open-ended, billed in arrears up
+        rent schedule is still generated - open-ended, billed up
         through today (see billing.sync_rent_schedule) instead of up
         through a check-out date. That schedule is kept caught up going
         forward by PaymentViewSet.get_queryset(), which re-syncs any
@@ -254,7 +257,7 @@ class TenantViewSet(viewsets.ModelViewSet):
             # Builds the *entire* rent schedule for the tenancy (not just a
             # single "First Period" invoice) - see billing.py. Runs
             # regardless of whether a check-out date is set - open-ended
-            # tenancies are billed in arrears up through today instead.
+            # tenancies are billed up through today instead.
             sync_rent_schedule(tenant)
 
         serializer = TenantSerializer(tenant, context=self.get_serializer_context())

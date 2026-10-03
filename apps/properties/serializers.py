@@ -30,8 +30,9 @@ class PropertySerializer(serializers.ModelSerializer):
     """
     Full representation for list/retrieve. Room occupancy counts use the
     same effective-status logic as Room.get_effective_status() (via the
-    shared `room_status_counts` helper) - maintenance always wins, then
-    "has an active tenant" = occupied, else vacant.
+    shared `room_status_counts` helper) - an active tenant
+    means occupied (even if flagged for maintenance), else maintenance if
+    flagged, else vacant.
     """
 
     group = PropertyGroupSerializer(read_only=True)

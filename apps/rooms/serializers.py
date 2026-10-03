@@ -60,6 +60,7 @@ class RoomSerializer(serializers.ModelSerializer):
     discount_periods = RoomDiscountPeriodSerializer(many=True, read_only=True)
     current_active_discount = serializers.SerializerMethodField()
     effective_status = serializers.SerializerMethodField()
+    active_tenants = serializers.SerializerMethodField()
 
     class Meta:
         model = Room
@@ -75,6 +76,7 @@ class RoomSerializer(serializers.ModelSerializer):
             "rent_term",
             "status",
             "effective_status",
+            "active_tenants",
             "assets",
             "discount_periods",
             "current_active_discount",
@@ -88,6 +90,16 @@ class RoomSerializer(serializers.ModelSerializer):
 
     def get_effective_status(self, obj):
         return obj.get_effective_status()
+
+    def get_active_tenants(self, obj):
+        # Uses the `active_tenants_prefetched` list set up in RoomViewSet
+        # when available, otherwise falls back to a direct query.
+        from apps.tenants.models import Tenant
+
+        tenants = getattr(obj, "active_tenants_prefetched", None)
+        if tenants is None:
+            tenants = obj.tenants.filter(status=Tenant.Status.ACTIVE)
+        return [{"id": t.id, "name": t.full_name} for t in tenants]
 
     def get_current_active_discount(self, obj):
         today = datetime.date.today().replace(day=1)

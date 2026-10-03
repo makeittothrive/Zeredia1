@@ -128,6 +128,7 @@ class TenantSerializer(BaseTenantSerializer):
     discount_periods = TenantDiscountPeriodSerializer(many=True, read_only=True)
     listed_rent = serializers.DecimalField(source="room.rent", max_digits=10, decimal_places=2, read_only=True)
     rent_discount = serializers.SerializerMethodField()
+    advance_returned = serializers.SerializerMethodField()
 
     class Meta:
         model = Tenant
@@ -143,6 +144,7 @@ class TenantSerializer(BaseTenantSerializer):
             "check_in",
             "check_out",
             "advance_amount",
+            "advance_returned",
             "agreed_rent",
             "listed_rent",
             "rent_discount",
@@ -161,6 +163,19 @@ class TenantSerializer(BaseTenantSerializer):
 
     def get_rent_discount(self, obj):
         return obj.rent_discount
+
+    def get_advance_returned(self, obj):
+        """
+        Total deposit refunded to this tenant so far: the sum of their
+        'Advance Return' expense entries. Reads `expense_entries.all()` (not
+        a fresh aggregate) so it rides the queryset prefetch instead of
+        firing one query per tenant. super_admin only - advance figures are
+        restricted for staff, so TenantStaffSerializer never includes it.
+        """
+        return sum(
+            (e.amount for e in obj.expense_entries.all() if e.category.is_advance_return),
+            Decimal("0"),
+        )
 
 
 class TenantStaffSerializer(BaseTenantSerializer):

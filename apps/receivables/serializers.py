@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from apps.common.approval import apply_approval_on_update, approval_fields_for
 from apps.common.money import round_money
 from apps.properties.models import Property
 from apps.properties.serializers import PropertyLiteSerializer
@@ -22,8 +23,8 @@ class PaymentTenantLiteSerializer(serializers.ModelSerializer):
 class PaymentTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentTransaction
-        fields = ["id", "amount", "method", "date", "created_at"]
-        read_only_fields = ["id", "created_at"]
+        fields = ["id", "amount", "method", "date", "transaction_number", "approval_status", "created_at"]
+        read_only_fields = ["id", "transaction_number", "approval_status", "created_at"]
 
 
 class PaymentSerializer(serializers.ModelSerializer):
@@ -33,6 +34,10 @@ class PaymentSerializer(serializers.ModelSerializer):
     transactions = PaymentTransactionSerializer(many=True, read_only=True)
     collected_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     balance = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    # Accounts view: only admin-approved money counts; pending bank payments are reported separately.
+    approved_collected_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    approved_balance = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    pending_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     status = serializers.CharField(source="computed_status", read_only=True)
 
     class Meta:
@@ -47,6 +52,9 @@ class PaymentSerializer(serializers.ModelSerializer):
             "transactions",
             "collected_amount",
             "balance",
+            "approved_collected_amount",
+            "approved_balance",
+            "pending_amount",
             "status",
             "created_at",
             "updated_at",
@@ -117,10 +125,23 @@ class CustomIncomeSerializer(serializers.ModelSerializer):
             "note",
             "method",
             "date",
+            "transaction_number",
+            "approval_status",
+            "approved_at",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "approval_status", "approved_at", "created_at", "updated_at"]
+
+    def create(self, validated_data):
+        # Bank income is pending until an admin approves it on the Reconciliation page.
+        validated_data.update(
+            approval_fields_for(validated_data.get("method"), validated_data.get("transaction_number", ""))
+        )
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        return super().update(instance, apply_approval_on_update(instance, validated_data))
 
     def validate_property_id(self, property_obj):
         # Same staff-scoping rationale as PaymentWriteSerializer.validate_tenant().

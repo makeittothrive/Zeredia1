@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError
 from django.db import models
 
+from apps.common.approval import ApprovalMixin, ApprovalQuerySet
 from apps.common.models import TimeStampedModel
 
 
@@ -85,7 +86,7 @@ class ExpenseCategory(TimeStampedModel):
         return self.name
 
 
-class Expense(TimeStampedModel):
+class Expense(ApprovalMixin, TimeStampedModel):
     """
     A single outflow entry: an operational cost (electricity, maintenance,
     ...), a company-wide "Common Expense" (property=None, split evenly
@@ -116,6 +117,8 @@ class Expense(TimeStampedModel):
     description = models.CharField(max_length=255)
     vendor = models.CharField(max_length=150, blank=True)
     date = models.DateField()
+
+    objects = ApprovalQuerySet.as_manager()
 
     class Meta:
         db_table = "expenses_expense"

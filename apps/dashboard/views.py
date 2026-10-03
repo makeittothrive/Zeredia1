@@ -119,8 +119,8 @@ class DashboardSummaryView(APIView):
             from apps.expenses.models import Expense
             from apps.receivables.models import CustomIncome
 
-            expenses_qs = Expense.objects.select_related("category")
-            custom_income_qs = CustomIncome.objects.all()
+            expenses_qs = Expense.objects.approved().select_related("category")
+            custom_income_qs = CustomIncome.objects.approved()
             payload["financials"] = self._financials(payments_qs, expenses_qs, custom_income_qs)
 
         return Response(payload)
@@ -166,7 +166,7 @@ class DashboardSummaryView(APIView):
             for p in payments
             if p.type == "rent"
             for t in p.transactions.all()
-            if month_start <= t.date < next_month_start
+            if t.is_approved and month_start <= t.date < next_month_start
         )
         custom_income_total = sum(
             ci.amount for ci in custom_income_qs if month_start <= ci.date < next_month_start
@@ -204,7 +204,8 @@ class DashboardSummaryView(APIView):
                 str(p.tenant.room.property_id),
                 {"total": Decimal("0"), "collected": Decimal("0"), "unpaid_count": 0},
             )
-            paid = sum((t.amount for t in p.transactions.all()), Decimal("0"))
+            # Only approved money counts; pending bank payments wait for reconciliation.
+            paid = sum((t.amount for t in p.transactions.all() if t.is_approved), Decimal("0"))
             row["total"] += p.amount
             row["collected"] += paid
             if round_money(p.amount - paid) > 0:
@@ -236,7 +237,7 @@ class DashboardSummaryView(APIView):
         # so a checked-out tenant whose deposit hasn't been refunded yet
         # still counts as held. Same basis as the Reports page.
         advance_received = sum(
-            t.amount for p in payments if p.type == "advance" for t in p.transactions.all()
+            t.amount for p in payments if p.type == "advance" for t in p.transactions.all() if t.is_approved
         )
         advance_returned_total = sum(e.amount for e in expenses if e.category.is_advance_return)
         advance_held = advance_received - advance_returned_total

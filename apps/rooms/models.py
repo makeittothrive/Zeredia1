@@ -32,8 +32,8 @@ class Room(TimeStampedModel):
     practice: `vacant` and `maintenance`. Whether a room shows as
     "occupied" is *derived* from whether it has an active Tenant
     (`effective_status` below), mirroring the frontend's `effSt` helper -
-    exactly like the frontend, `maintenance` always takes priority over
-    tenancy. `Status.OCCUPIED` is kept in the choices for backward
+    an active tenancy always takes priority over the
+    maintenance flag. `Status.OCCUPIED` is kept in the choices for backward
     compatibility but should not normally be set directly; approving a
     tenant does not touch this field at all - `effective_status` picks it
     up automatically because the Tenant now exists.
@@ -73,16 +73,24 @@ class Room(TimeStampedModel):
 
     def get_effective_status(self):
         """
-        Mirrors the frontend's `effSt`: maintenance always wins; otherwise
-        occupied if there's at least one active tenancy; otherwise vacant.
+        A room with an active (not yet checked-out) tenancy is always
+        OCCUPIED, even if it also carries the manual maintenance flag.
+        Otherwise it is MAINTENANCE if flagged, else VACANT.
         Local import avoids a circular dependency (tenants imports rooms).
         """
-        if self.status == self.Status.MAINTENANCE:
-            return self.Status.MAINTENANCE
         from apps.tenants.models import Tenant
 
-        has_active_tenant = self.tenants.filter(status=Tenant.Status.ACTIVE).exists()
-        return self.Status.OCCUPIED if has_active_tenant else self.Status.VACANT
+        prefetched = getattr(self, "active_tenants_prefetched", None)
+        has_active = (
+            bool(prefetched)
+            if prefetched is not None
+            else self.tenants.filter(status=Tenant.Status.ACTIVE).exists()
+        )
+        if has_active:
+            return self.Status.OCCUPIED
+        if self.status == self.Status.MAINTENANCE:
+            return self.Status.MAINTENANCE
+        return self.Status.VACANT
 
 
 class RoomAsset(TimeStampedModel):

@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from apps.common.approval import apply_approval_on_update, approval_fields_for
 from apps.properties.models import Property
 from apps.properties.serializers import PropertyLiteSerializer
 from apps.tenants.models import Tenant
@@ -60,11 +61,24 @@ class ExpenseSerializer(serializers.ModelSerializer):
             "description",
             "vendor",
             "date",
+            "transaction_number",
+            "approval_status",
+            "approved_at",
             "per_property_share",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "approval_status", "approved_at", "created_at", "updated_at"]
+
+    def create(self, validated_data):
+        # Bank expenses are pending until an admin approves them on the Reconciliation page.
+        validated_data.update(
+            approval_fields_for(validated_data.get("method"), validated_data.get("transaction_number", ""))
+        )
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        return super().update(instance, apply_approval_on_update(instance, validated_data))
 
     def get_per_property_share(self, obj):
         if not obj.category.splits_across_properties:
