@@ -130,6 +130,7 @@ class TenantSerializer(BaseTenantSerializer):
     rent_discount = serializers.SerializerMethodField()
     advance_returned = serializers.SerializerMethodField()
     advance_received = serializers.SerializerMethodField()
+    advance_pending = serializers.SerializerMethodField()
 
     class Meta:
         model = Tenant
@@ -147,6 +148,7 @@ class TenantSerializer(BaseTenantSerializer):
             "advance_amount",
             "advance_returned",
             "advance_received",
+            "advance_pending",
             "agreed_rent",
             "listed_rent",
             "rent_discount",
@@ -180,6 +182,19 @@ class TenantSerializer(BaseTenantSerializer):
                 if p.type == "advance"
                 for t in p.transactions.all()
                 if t.approval_status == "approved"
+            ),
+            Decimal("0"),
+        )
+
+    def get_advance_pending(self, obj):
+        """Advance paid by bank but not yet approved on the Reconciliation page."""
+        return sum(
+            (
+                t.amount
+                for p in obj.payments.all()
+                if p.type == "advance"
+                for t in p.transactions.all()
+                if t.approval_status == "pending"
             ),
             Decimal("0"),
         )
