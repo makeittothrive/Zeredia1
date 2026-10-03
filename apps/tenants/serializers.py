@@ -129,6 +129,7 @@ class TenantSerializer(BaseTenantSerializer):
     listed_rent = serializers.DecimalField(source="room.rent", max_digits=10, decimal_places=2, read_only=True)
     rent_discount = serializers.SerializerMethodField()
     advance_returned = serializers.SerializerMethodField()
+    advance_received = serializers.SerializerMethodField()
 
     class Meta:
         model = Tenant
@@ -145,6 +146,7 @@ class TenantSerializer(BaseTenantSerializer):
             "check_out",
             "advance_amount",
             "advance_returned",
+            "advance_received",
             "agreed_rent",
             "listed_rent",
             "rent_discount",
@@ -163,6 +165,24 @@ class TenantSerializer(BaseTenantSerializer):
 
     def get_rent_discount(self, obj):
         return obj.rent_discount
+
+    def get_advance_received(self, obj):
+        """
+        Advance (deposit) money actually received: approved collections
+        against this tenant's ADVANCE invoice(s). Nothing recorded -> 0, and
+        pending (unapproved) bank payments don't count yet. Reads the
+        `payments__transactions` prefetch, so no extra query per tenant.
+        """
+        return sum(
+            (
+                t.amount
+                for p in obj.payments.all()
+                if p.type == "advance"
+                for t in p.transactions.all()
+                if t.approval_status == "approved"
+            ),
+            Decimal("0"),
+        )
 
     def get_advance_returned(self, obj):
         """
