@@ -3,7 +3,8 @@ Support code for the frontend's "Payment History" page.
 
 The page shows one line per *customer* (TenantProfile - the real-world
 person, matched across stays by phone number, see tenants.models) who has
-at least one fully-paid rent/advance invoice matching the current filters.
+at least one rent/advance invoice with approved money collected (fully or
+partially paid) matching the current filters.
 Clicking a row opens a modal with the customer's complete ledger: every
 rent/advance invoice (paid or not, across every one of their tenancies)
 plus every "Advance Return" (deposit refund) recorded against them.
@@ -28,6 +29,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.common.approval import ApprovalStatus
 from apps.common.money import round_money
 from apps.expenses.models import Expense
 from apps.tenants.models import Tenant, TenantProfile
@@ -40,11 +42,16 @@ TENANT_KEY_PREFIX = "tenant-"
 # ---------------------------------------------------------------- helpers
 
 
+def _approved_txs(payment):
+    """Transactions that count in the accounts. Pending bank payments (not yet
+    approved on the Reconciliation page) are left out. Filters in Python so it
+    rides the prefetched `.all()` instead of running a query per invoice."""
+    return [t for t in payment.transactions.all() if t.approval_status == ApprovalStatus.APPROVED]
+
+
 def _collected(payment):
-    # Reads the prefetched `.all()` instead of Payment.collected_amount
-    # (which re-queries via `.aggregate()`) - same approach as
-    # apps.tenants.history._collected.
-    return sum((t.amount for t in payment.transactions.all()), Decimal("0"))
+    # Approved money only - see _approved_txs.
+    return sum((t.amount for t in _approved_txs(payment)), Decimal("0"))
 
 
 def _payment_status(payment):
@@ -92,7 +99,7 @@ def _scoped_payment_queryset(user):
 
 def build_customer_rows(request):
     """
-    One row per customer with at least one PAID invoice matching the
+    One row per customer with at least one PAID or PARTIALLY paid invoice matching the
     current filters (?q, ?property, ?type, ?method, ?due_from, ?due_to) -
     totals on the row only reflect the matching invoices, same rule the
     Receivables page uses for its own filtered totals.
@@ -130,7 +137,10 @@ def build_customer_rows(request):
     groups = {}
     order = []
     for payment in qs:
-        if _payment_status(payment) != "paid":
+        # Any invoice with approved money against it counts - fully paid OR
+        # partially paid. Invoices with nothing collected are skipped.
+        status = _payment_status(payment)
+        if status not in ("paid", "partial"):
             continue
 
         tenant = payment.tenant
@@ -153,8 +163,9 @@ def build_customer_rows(request):
         g = groups[key]
         g["properties"].add(tenant.room.property.name)
         g["invoice_count"] += 1
-        g["total_paid"] += payment.amount
-        for tx in payment.transactions.all():
+        # Fully paid -> the invoice amount; partial -> only what was actually collected.
+        g["total_paid"] += payment.amount if status == "paid" else _collected(payment)
+        for tx in _approved_txs(payment):
             if tx.method == "cash":
                 g["cash_total"] += tx.amount
             elif tx.method == "bank":
@@ -191,7 +202,7 @@ class CustomerRowSerializer(serializers.Serializer):
 class PaymentHistoryTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentTransaction
-        fields = ["id", "amount", "method", "date"]
+        fields = ["id", "amount", "method", "date", "approval_status"]
         read_only_fields = fields
 
 

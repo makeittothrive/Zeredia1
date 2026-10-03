@@ -125,7 +125,7 @@ class TenantHistoryStaffSerializer(TenantStaffSerializer):
 class HistoryTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentTransaction
-        fields = ["id", "amount", "method", "date"]
+        fields = ["id", "amount", "method", "date", "approval_status"]
         read_only_fields = fields
 
 
@@ -133,7 +133,12 @@ def _collected(payment):
     # Reads .all() (not Payment.collected_amount, which re-queries) so it
     # rides the `payments__transactions` prefetch - same approach as
     # BaseTenantSerializer.get_outstanding().
-    return sum((t.amount for t in payment.transactions.all()), Decimal("0"))
+    # Approved money only: pending bank payments don't count until an admin
+    # approves them on the Reconciliation page.
+    return sum(
+        (t.amount for t in payment.transactions.all() if t.approval_status == "approved"),
+        Decimal("0"),
+    )
 
 
 class HistoryPaymentSerializer(serializers.ModelSerializer):

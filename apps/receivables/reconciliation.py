@@ -3,6 +3,7 @@ Bank reconciliation.
 
 GET  /api/v1/receivables/reconciliation/?date_from=&date_to=&status=pending|approved|all&property=
 POST /api/v1/receivables/reconciliation/approve/   {"items": [{"kind": "payment|income|expense", "id": "<uuid>"}]}
+POST /api/v1/receivables/reconciliation/cancel/    {"items": [{"kind": "payment|income|expense", "id": "<uuid>"}]}
 
 Every BANK entry (rent / advance collections, custom income, expenses) is
 listed on the day it was RECORDED in the system (created_at, in the project
@@ -12,11 +13,19 @@ up in today's reconciliation, with 01/10/2026 displayed in `date_entered`.
 
 Approving an entry is what makes it count in the accounts (see
 apps.common.approval). Only a super admin can approve.
+
+Cancelling removes a still-PENDING bank entry as if it had never been
+recorded. For a rent / advance collection that means the PaymentTransaction
+is deleted, so the invoice's balance goes back up and it re-appears in the
+outstanding receivables list (Payment.balance / computed_status are derived
+from the transactions). An already-approved entry cannot be cancelled - it
+is already in the accounts.
 """
 import datetime
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import ProtectedError
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
@@ -186,3 +195,39 @@ class ReconciliationApproveView(APIView):
                     obj.approve(request.user)
                     approved += 1
         return Response({"approved": approved})
+
+
+class ReconciliationCancelView(APIView):
+    """Cancel pending bank entries (super admin only). All-or-nothing."""
+
+    permission_classes = [IsAuthenticated, IsSuperAdmin]
+
+    MODELS = ReconciliationApproveView.MODELS
+
+    def post(self, request):
+        items = request.data.get("items")
+        if items is None and request.data.get("kind"):
+            items = [{"kind": request.data.get("kind"), "id": request.data.get("id")}]
+        if not items:
+            raise ValidationError({"items": "At least one item is required."})
+
+        cancelled = 0
+        with transaction.atomic():
+            for item in items:
+                model = self.MODELS.get(item.get("kind"))
+                if model is None:
+                    raise ValidationError({"items": "kind must be payment, income or expense."})
+                try:
+                    obj = model.objects.select_for_update().get(pk=item.get("id"), method="bank")
+                except (model.DoesNotExist, ValueError, TypeError, DjangoValidationError):
+                    raise ValidationError({"items": f"Bank entry {item.get('id')} not found."})
+                if obj.approval_status != ApprovalStatus.PENDING:
+                    raise ValidationError({"items": "Only pending entries can be cancelled - this one is already approved."})
+                try:
+                    # Deleting the PaymentTransaction is what restores the invoice:
+                    # its balance goes back up and it returns to the receivables list.
+                    obj.delete()
+                except ProtectedError:
+                    raise ValidationError({"items": "This entry is linked to other records and cannot be cancelled."})
+                cancelled += 1
+        return Response({"cancelled": cancelled})

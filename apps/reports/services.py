@@ -246,6 +246,18 @@ def build_range_report(*, user, date_from, date_to, property_=None):
     def _returned(pid):
         return sum((e.amount for e in advance_return_in_range if e.property_id == pid), ZERO)
 
+    def _returned_by_method(pid, method):
+        """Deposits refunded in the range for one property, paid by `method` (cash/bank)."""
+        return sum(
+            (e.amount for e in advance_return_in_range if e.property_id == pid and e.method == method), ZERO
+        )
+
+    # Cash / Bank Received are net of deposits refunded by that same method:
+    # a refund paid in cash comes out of Cash Received, one paid by bank out of
+    # Bank Received. (Total Income is left gross; the refund shows under Expenses.)
+    advance_return_cash = sum((_returned_by_method(pid, ExpensePaymentMethod.CASH) for pid in my_property_ids), ZERO)
+    advance_return_bank = sum((_returned_by_method(pid, ExpensePaymentMethod.BANK) for pid in my_property_ids), ZERO)
+
     income_range = {
         "cash": rent_income_range["cash"] + custom_income_range["cash"] + advance_in_range["cash"],
         "bank": rent_income_range["bank"] + custom_income_range["bank"] + advance_in_range["bank"],
@@ -324,8 +336,8 @@ def build_range_report(*, user, date_from, date_to, property_=None):
             {
                 "property_id": p.id,
                 "property_name": p.name,
-                "cash": p_income_range["cash"],
-                "bank": p_income_range["bank"],
+                "cash": p_income_range["cash"] - _returned_by_method(p.id, ExpensePaymentMethod.CASH),
+                "bank": p_income_range["bank"] - _returned_by_method(p.id, ExpensePaymentMethod.BANK),
                 "income": p_income_range["total"],
                 "expenses": p_period_expense,
                 "net": p_income_range["total"] - p_period_expense,
@@ -357,8 +369,8 @@ def build_range_report(*, user, date_from, date_to, property_=None):
             "advance_returns": advance_returns_total,
         },
         "period": {
-            "cash_received": income_range["cash"] ,
-            "bank_received": income_range["bank"] ,
+            "cash_received": income_range["cash"] - advance_return_cash,
+            "bank_received": income_range["bank"] - advance_return_bank,
             "total_income": income_range["total"],
             "expenses": period_expense_total,
             "net": income_range["total"] - period_expense_total,
