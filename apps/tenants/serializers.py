@@ -259,7 +259,7 @@ class TenantWriteSerializer(serializers.ModelSerializer):
     discount_periods = TenantDiscountPeriodSerializer(many=True, required=False)
     # Not a real model field any more (Tenant.broker is a FK to brokers.Broker) -
     # declared explicitly so it stays writable; resolved to a Broker row in
-    # create()/update() via Broker.get_or_create_by_name().
+    # create()/update() via Broker.get_by_name() (lookup only - never creates).
     broker_name = serializers.CharField(max_length=200, required=False, allow_blank=True)
 
     class Meta:
@@ -284,6 +284,19 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         # Check-out is optional: it isn't collected on the create form and
         # is added later via Edit. Explicit here so the contract is obvious.
         extra_kwargs = {"check_out": {"required": False, "allow_null": True}}
+
+    def validate_broker_name(self, value):
+        # Brokers are created only on the Brokers page; a booking may only
+        # reference one that already exists.
+        value = (value or "").strip()
+        if not value:
+            return ""
+        broker = Broker.get_by_name(value)
+        if broker is None:
+            raise serializers.ValidationError(
+                f'Broker "{value}" does not exist. Create it from the Brokers page first.'
+            )
+        return broker.name
 
     # The app works in whole dirhams (the UI rounds every amount), so
     # money entered here is stored as a whole number too.
@@ -351,9 +364,9 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         documents = validated_data.pop("documents", [])
         discount_periods = validated_data.pop("discount_periods", [])
         validated_data["status"] = Tenant.Status.PENDING_APPROVAL
-        # Resolves (or creates) the Broker row for whatever name was typed -
-        # this is the one place a new broker gets persisted from a booking.
-        validated_data["broker"] = Broker.get_or_create_by_name(validated_data.pop("broker_name", ""))
+        # Looks up the existing Broker row for the selected name (validated
+        # in validate_broker_name) - a booking never creates a broker.
+        validated_data["broker"] = Broker.get_by_name(validated_data.pop("broker_name", ""))
         # Same phone -> same person: reuse their TenantProfile instead of
         # creating a new, disconnected one for every booking.
         validated_data["profile"] = TenantProfile.get_or_create_for_phone(
@@ -378,7 +391,7 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         # it when it actually is, so an edit that doesn't touch the broker
         # field never disturbs the Broker already on record.
         if "broker_name" in validated_data:
-            validated_data["broker"] = Broker.get_or_create_by_name(validated_data.pop("broker_name"))
+            validated_data["broker"] = Broker.get_by_name(validated_data.pop("broker_name"))
 
         # Snapshot the billing-relevant fields *before* they're overwritten,
         # so we can tell afterwards whether the rent schedule actually needs

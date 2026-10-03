@@ -113,13 +113,10 @@ class Broker(TimeStampedModel):
     Replaces the old approach of storing a free-text `broker_name` +
     recomputed `broker_is_staff` boolean directly on every Tenant row.
 
-    Created two ways:
-    - Automatically, the first time someone types a new broker name into
-      a tenant booking (see get_or_create_by_name(), called from
-      tenants.serializers.TenantWriteSerializer).
-    - Directly, from the "Create Broker" modal on the Brokers page,
-      where a super_admin sets the name and (optionally) the
-      "Staff Broker" checkbox, which maps straight to `is_staff` below.
+    Created only from the "Create Broker" modal on the Brokers page,
+    where a super_admin sets the name and (optionally) the
+    "Staff Broker" checkbox, which maps straight to `is_staff` below.
+    Tenant bookings can only pick an existing broker.
 
     `is_staff` lives here (not on Tenant, and no longer derived from
     accounts.User) since it describes the broker, not any one booking -
@@ -153,20 +150,17 @@ class Broker(TimeStampedModel):
         return self.name
 
     @classmethod
-    def get_or_create_by_name(cls, name):
+    def get_by_name(cls, name):
         """
-        Resolves free-text broker input (from a tenant booking) to a
-        Broker row, matching case-insensitively so "John" and "john"
-        share one row, and creating a new (non-staff) row the first
-        time a name is used. Returns None for blank input.
+        Resolves broker input (from a tenant booking) to an existing
+        Broker row, matching case-insensitively. Never creates a row -
+        brokers are created only from the Brokers page. Returns None for
+        blank input or when no broker has that name.
         """
         name = (name or "").strip()
         if not name:
             return None
-        existing = cls.objects.filter(name__iexact=name).first()
-        if existing:
-            return existing
-        return cls.objects.create(name=name)
+        return cls.objects.filter(name__iexact=name).first()
 
 
 class BrokerPayment(TimeStampedModel):
