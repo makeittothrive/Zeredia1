@@ -66,14 +66,30 @@ class BrokerPaymentSerializer(serializers.ModelSerializer):
     # from - the mirrored expense is booked against it, not the tenant's room.
     property = serializers.PrimaryKeyRelatedField(queryset=Property.objects.all(), required=False, allow_null=True)
     propertyName = serializers.CharField(source="property.name", read_only=True, default=None)
+    # Bank reference (bank payments only). It is stored on the mirrored Expense,
+    # which is what the Reconciliation page lists and approves.
+    transaction_number = serializers.CharField(required=False, allow_blank=True, max_length=100, write_only=True)
+    approval_status = serializers.CharField(source="expense.approval_status", read_only=True, default=None)
 
     class Meta:
         model = BrokerPayment
         fields = [
             "id", "tenant", "brokerName", "tenantName", "property", "propertyName",
-            "amount", "date", "method", "created_at",
+            "amount", "date", "method", "transaction_number", "approval_status", "created_at",
         ]
         read_only_fields = ["id", "created_at"]
+
+    def create(self, validated_data):
+        txn = validated_data.pop("transaction_number", "")
+        instance = super().create(validated_data)
+        instance._transaction_number = txn
+        return instance
+
+    def update(self, instance, validated_data):
+        txn = validated_data.pop("transaction_number", None)
+        instance = super().update(instance, validated_data)
+        instance._transaction_number = txn
+        return instance
 
     def validate_amount(self, value):
         # Amounts are stored as whole numbers (same rule as rent payments -

@@ -12,6 +12,30 @@ from apps.rooms.serializers import RoomTypeSerializer, YearMonthField
 from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile, normalize_phone
 
 
+ROOM_OCCUPIED_MESSAGE = "The room is occupied by another tenant."
+
+
+def room_is_occupied_for(room, check_in, exclude_pk=None):
+    """
+    True when `room` cannot take a booking starting on `check_in`.
+
+    Every currently active tenant of the room is checked:
+    - no check-out date -> the room is occupied indefinitely, so no booking;
+    - check_in on or before their check-out date -> still occupied.
+    A booking is only allowed when check_in is strictly after the check-out
+    date of every active tenant in the room.
+    """
+    active = Tenant.objects.filter(room=room, status=Tenant.Status.ACTIVE)
+    if exclude_pk is not None:
+        active = active.exclude(pk=exclude_pk)
+    for other in active:
+        if other.check_out is None:
+            return True
+        if check_in is None or check_in <= other.check_out:
+            return True
+    return False
+
+
 class TenantProfileSearchSerializer(serializers.ModelSerializer):
     """Typeahead result row - just enough to show a match and autofill a booking form."""
 
@@ -338,6 +362,20 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         if request and room and not request.user.is_super_admin:
             if request.user.property_id != room.property_id:
                 raise serializers.ValidationError({"room": "You may only book rooms in your own property."})
+
+        # Occupancy: a room with an active tenant can only be booked for a
+        # check-in date after that tenant's check-out date (and never while
+        # they have no check-out date). Checked on create, and when a
+        # still-pending booking's room or check-in date is changed.
+        if room and check_in and (
+            self.instance is None
+            or (
+                self.instance.status == Tenant.Status.PENDING_APPROVAL
+                and (room != self.instance.room or check_in != self.instance.check_in)
+            )
+        ):
+            if room_is_occupied_for(room, check_in, exclude_pk=getattr(self.instance, "pk", None)):
+                raise serializers.ValidationError({"room": ROOM_OCCUPIED_MESSAGE})
 
         # Blacklist only blocks *new* bookings - editing an existing
         # tenancy (e.g. one already active before the person was

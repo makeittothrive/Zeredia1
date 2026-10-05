@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.db.models import Sum
 
+from apps.common.approval import apply_approval_on_update, approval_fields_for
 from apps.common.money import round_money
 from apps.expenses.models import Expense, ExpenseCategory
 from apps.tenants.models import Tenant
@@ -38,19 +39,32 @@ def sync_commission_expense(broker_payment):
     else:
         property_ = tenant.room.property if tenant.room_id else None
     description = f"Broker commission \u2013 {tenant.full_name}"
+    # Bank reference typed on the payment form (None = not supplied this time).
+    txn = getattr(broker_payment, "_transaction_number", None)
 
     if broker_payment.expense_id:
         expense = broker_payment.expense
+        # Same approval rules as any other expense: a bank commission is pending
+        # until approved on the Reconciliation page, and editing its amount /
+        # method / date sends it back to pending.
+        values = {
+            "amount": broker_payment.amount,
+            "method": broker_payment.method,
+            "date": broker_payment.date,
+        }
+        if txn is not None:
+            values["transaction_number"] = txn
+        values = apply_approval_on_update(expense, values)
+        for field, value in values.items():
+            setattr(expense, field, value)
         expense.property = property_
         expense.category = category
-        expense.amount = broker_payment.amount
-        expense.method = broker_payment.method
-        expense.date = broker_payment.date
         expense.description = description
         expense.vendor = tenant.broker_name
         expense.save()
     else:
         expense = Expense.objects.create(
+            **approval_fields_for(broker_payment.method, txn or ""),
             property=property_,
             category=category,
             amount=broker_payment.amount,

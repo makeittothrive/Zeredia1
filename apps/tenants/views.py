@@ -22,7 +22,14 @@ from .history import (
     left_on_expression,
 )
 from .models import Tenant, TenantProfile
-from .serializers import TenantProfileSearchSerializer, TenantSerializer, TenantStaffSerializer, TenantWriteSerializer
+from .serializers import (
+    ROOM_OCCUPIED_MESSAGE,
+    TenantProfileSearchSerializer,
+    TenantSerializer,
+    TenantStaffSerializer,
+    TenantWriteSerializer,
+    room_is_occupied_for,
+)
 
 
 class TenantViewSet(viewsets.ModelViewSet):
@@ -243,6 +250,11 @@ class TenantViewSet(viewsets.ModelViewSet):
             tenant = Tenant.objects.select_for_update().get(pk=tenant.pk)
             if tenant.status != Tenant.Status.PENDING_APPROVAL:
                 raise ValidationError({"detail": "Only pending bookings can be approved."})
+
+            # Same occupancy rule as booking creation, so two overlapping
+            # pending bookings can't both be approved for one room.
+            if room_is_occupied_for(tenant.room, tenant.check_in, exclude_pk=tenant.pk):
+                raise ValidationError({"detail": ROOM_OCCUPIED_MESSAGE})
 
             tenant.status = Tenant.Status.ACTIVE
             tenant.save(update_fields=["status", "updated_at"])
