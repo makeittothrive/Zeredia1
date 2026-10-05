@@ -72,6 +72,9 @@ class TenantViewSet(viewsets.ModelViewSet):
                 .annotate(left_on=left_on_expression())
                 .order_by("-left_on", "-check_in", "-created_at")
             )
+        # Rejected bookings stay in the database but are hidden everywhere
+        # (Tenants, Bookings, Approvals, History).
+        qs = qs.exclude(status=Tenant.Status.REJECTED)
         user = self.request.user
         if user.is_super_admin:
             return qs
@@ -265,17 +268,15 @@ class TenantViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def reject(self, request, pk=None):
-        """Rejects a pending booking: archives it as checked out, same as a normal
-        check-out, so the record (and the fact it was never approved) is kept for
-        the audit trail instead of being deleted. No payments exist yet for a
-        pending tenant, so there's nothing else to unwind."""
+        """Rejects a pending booking: marks it status=rejected, which hides it from
+        every tenant/booking list while keeping the row in the database. No
+        payments exist yet for a pending tenant, so there's nothing else to unwind."""
         tenant = self.get_object()
         if tenant.status != Tenant.Status.PENDING_APPROVAL:
             raise ValidationError({"detail": "Only pending bookings can be rejected."})
-        tenant.status = Tenant.Status.CHECKED_OUT
+        tenant.status = Tenant.Status.REJECTED
         tenant.save(update_fields=["status", "updated_at"])
-        serializer = self.get_serializer(tenant)
-        return Response(serializer.data)
+        return Response({"id": str(tenant.pk), "status": tenant.status})
 
     @action(detail=True, methods=["post"], url_path="check-out")
     def check_out(self, request, pk=None):

@@ -121,6 +121,7 @@ class Tenant(TimeStampedModel):
         PENDING_APPROVAL = "pending_approval", "Pending Approval"
         ACTIVE = "active", "Active"
         CHECKED_OUT = "checked_out", "Checked Out"
+        REJECTED = "rejected", "Rejected"
 
     room = models.ForeignKey(
         "rooms.Room", on_delete=models.PROTECT, related_name="tenants"
