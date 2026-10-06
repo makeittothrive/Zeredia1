@@ -82,6 +82,29 @@ class PropertySerializer(serializers.ModelSerializer):
         except LookupError:
             return 0
 
+    def get_to_be_vacated_count(self, obj):
+        """
+        Rooms in this property whose active tenant has a check-out date
+        set. No check-out date = the room is not going to be vacated.
+        Counts distinct rooms (not tenants) so it lines up with the
+        Occupied figure.
+        """
+        try:
+            from apps.tenants.models import Tenant
+
+            return (
+                Tenant.objects.filter(
+                    room__property_id=obj.id,
+                    status=Tenant.Status.ACTIVE,
+                    check_out__isnull=False,
+                )
+                .values("room_id")
+                .distinct()
+                .count()
+            )
+        except LookupError:
+            return 0
+
     def get_stats(self, obj):
         """
         The exact shape the frontend's Properties page cards read
@@ -101,6 +124,7 @@ class PropertySerializer(serializers.ModelSerializer):
             "vacant": counts["vacant"],
             "maintenance": counts["maintenance"],
             "activeTenants": self.get_active_tenant_count(obj),
+            "toBeVacated": self.get_to_be_vacated_count(obj),
         }
 
         request = self.context.get("request")

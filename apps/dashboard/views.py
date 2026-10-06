@@ -241,6 +241,39 @@ class DashboardSummaryView(APIView):
         )
         advance_returned_total = sum(e.amount for e in expenses if e.category.is_advance_return)
         advance_held = advance_received - advance_returned_total
+
+        # Advance summary (all-time, same basis as Advance Held): deposit
+        # cash received, deposits refunded, and the net still held - both
+        # portfolio-wide and per property. Received is attributed to the
+        # property of the tenant's room; returns to Expense.property
+        # (Advance Return categories are never company-wide, see
+        # Expense.clean()). Whole-dirham rounding before subtracting so
+        # Advance - Return = Net always holds on screen.
+        adv_by_property_raw = {}
+        for p in payments:
+            if p.type != "advance":
+                continue
+            row = adv_by_property_raw.setdefault(
+                str(p.tenant.room.property_id), {"advance": Decimal("0"), "returned": Decimal("0")}
+            )
+            row["advance"] += sum((t.amount for t in p.transactions.all() if t.is_approved), Decimal("0"))
+        for e in expenses:
+            if not e.category.is_advance_return or e.property_id is None:
+                continue
+            row = adv_by_property_raw.setdefault(
+                str(e.property_id), {"advance": Decimal("0"), "returned": Decimal("0")}
+            )
+            row["returned"] += e.amount
+
+        advance_by_property = []
+        for property_id, row in adv_by_property_raw.items():
+            adv = round_money(row["advance"])
+            ret = round_money(row["returned"])
+            advance_by_property.append(
+                {"property_id": property_id, "advance": adv, "advance_return": ret, "net": adv - ret}
+            )
+        advance_total = sum((r["advance"] for r in advance_by_property), Decimal("0"))
+        advance_return_total = sum((r["advance_return"] for r in advance_by_property), Decimal("0"))
         # Also scoped to the current month, dated by Expense.date, so
         # `net_revenue` never mixes a this-month income figure with an
         # all-time expense figure.
@@ -270,6 +303,12 @@ class DashboardSummaryView(APIView):
             "net_revenue": gross_collected - operational_expenses,
             "overdue": {"amount": overdue_amount, "count": len(overdue_payments)},
             "advance_held": advance_held,
+            "advance_summary": {
+                "advance": advance_total,
+                "advance_return": advance_return_total,
+                "net": advance_total - advance_return_total,
+                "by_property": advance_by_property,
+            },
             "this_month_receivables": {
                 "total": this_month_total,
                 "collected": this_month_collected,
