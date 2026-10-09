@@ -2,7 +2,7 @@ import datetime
 import unittest
 from decimal import Decimal
 
-from apps.tenants.billing import generate_rent_periods
+from apps.tenants.billing import apply_first_month_override, generate_rent_periods
 
 D = datetime.date
 
@@ -56,6 +56,23 @@ class MonthlyUpFrontBillingTests(unittest.TestCase):
     def test_weekly_unchanged_arrears(self):
         ps = generate_rent_periods(D(2026, 10, 5), D(2026, 10, 26), Decimal(700), rent_term="weekly")
         self.assertEqual([p.due_date for p in ps], [D(2026, 10, 12), D(2026, 10, 19), D(2026, 10, 26)])
+
+
+class FirstMonthOverrideTests(unittest.TestCase):
+    def test_only_the_first_period_is_overridden(self):
+        ps = apply_first_month_override(monthly(D(2026, 10, 7), D(2026, 12, 31), rent=1000), Decimal(700), "monthly")
+        self.assertEqual([p.amount for p in ps], [Decimal(700), Decimal(1000), Decimal(1000)])
+
+    def test_none_override_is_a_no_op(self):
+        base = monthly(D(2026, 10, 7), D(2026, 12, 31), rent=1000)
+        self.assertEqual([p.amount for p in apply_first_month_override(base, None, "monthly")], [p.amount for p in base])
+
+    def test_non_monthly_rooms_ignore_the_override(self):
+        base = generate_rent_periods(D(2026, 10, 5), D(2026, 10, 26), Decimal(700), rent_term="weekly")
+        self.assertEqual([p.amount for p in apply_first_month_override(base, Decimal(1), "weekly")], [p.amount for p in base])
+
+    def test_no_periods_is_fine(self):
+        self.assertEqual(apply_first_month_override([], Decimal(5), "monthly"), [])
 
 
 if __name__ == "__main__":

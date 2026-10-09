@@ -21,6 +21,7 @@ from .history import (
     history_financial_extras,
     left_on_expression,
 )
+from . import shifts as room_shifts
 from .models import Tenant, TenantProfile
 from .serializers import (
     ROOM_OCCUPIED_MESSAGE,
@@ -66,10 +67,18 @@ class TenantViewSet(viewsets.ModelViewSet):
             # both hops means it reads transactions in Python instead of
             # firing a `.transactions.aggregate()` query per payment.
             "payments__transactions",
+            # Backs BaseTenantSerializer.get_room_shifts() (Tenant Details).
+            "room_shifts__from_room",
+            "room_shifts__to_room__property",
+            "room_shifts__shifted_by",
             # Backs TenantSerializer.get_advance_returned() (History / Tenants
             # "Advance Return" column) - one prefetch instead of a query per row.
             "expense_entries__category",
         )
+        if self.action in ("list", "retrieve", "to_be_vacated"):
+            # Apply any scheduled room shift whose date has arrived, so the
+            # list (and room occupancy) is never stale. No-op when nothing is due.
+            room_shifts.apply_due_shifts()
         if self.action in ("history", "history_detail"):
             # History page: past tenancies only, newest departure first.
             # `left_on` is annotated here so the list, its date filters and
@@ -149,7 +158,7 @@ class TenantViewSet(viewsets.ModelViewSet):
         """
         from apps.rooms.models import Room
 
-        from .billing import MONTHLY, generate_rent_periods
+        from .billing import MONTHLY, apply_first_month_override, generate_rent_periods
 
         room_id = request.data.get("room")
         rent_term = MONTHLY
@@ -193,13 +202,52 @@ class TenantViewSet(viewsets.ModelViewSet):
                 {"from_month": from_month, "to_month": to_month, "discounted_rent": discounted_rent}
             )
 
-        # No check-out date -> no schedule (mirrors approve(): the schedule
-        # is generated later, once a check-out date is added via Edit).
-        periods = generate_rent_periods(check_in, check_out, agreed_rent, discount_periods, rent_term=rent_term)
+        # Optional override for the first month's invoice only (monthly rooms).
+        first_month_override = None
+        first_month_raw = request.data.get("first_month_rent")
+        if first_month_raw not in (None, ""):
+            try:
+                first_month_override = Decimal(str(first_month_raw))
+            except (InvalidOperation, TypeError):
+                raise ValidationError({"detail": "first_month_rent must be a valid number."})
+            if first_month_override < 0:
+                raise ValidationError({"detail": "first_month_rent cannot be negative."})
+
+        # The auto-calculated first month (agreed rent, prorated for a
+        # mid-month check-in, discount schedule applied) - always returned for
+        # monthly rooms, even with no check-out date, so the booking form can
+        # show it and pre-fill the editable "First month rent" box.
+        first_month = None
+        if rent_term == MONTHLY:
+            first_auto = generate_rent_periods(
+                check_in, None, agreed_rent, discount_periods, rent_term=MONTHLY, bill_through=check_in
+            )
+            if first_auto:
+                fp = first_auto[0]
+                first_month = {
+                    "period_start": fp.period_start.isoformat(),
+                    "period_end": fp.period_end.isoformat(),
+                    "due_date": fp.due_date.isoformat(),
+                    "auto_amount": fp.amount,
+                    "amount": first_month_override if first_month_override is not None else fp.amount,
+                    "is_override": first_month_override is not None,
+                    "label": fp.label,
+                    "discounted": fp.discounted,
+                    "prorated": fp.prorated,
+                }
+
+        # No check-out date -> no full schedule here, but the first month is
+        # still billed on approval (monthly rooms bill the current month up front).
+        periods = apply_first_month_override(
+            generate_rent_periods(check_in, check_out, agreed_rent, discount_periods, rent_term=rent_term),
+            first_month_override,
+            rent_term,
+        )
 
         return Response(
             {
                 "schedule_pending": check_out is None,
+                "first_month": first_month,
                 "periods": [
                     {
                         "period_start": p.period_start.isoformat(),
@@ -361,6 +409,73 @@ class TenantViewSet(viewsets.ModelViewSet):
 
         serializer = self.get_serializer(tenant)
         return Response(serializer.data)
+
+    @action(detail=True, methods=["get"], url_path="shift-options")
+    def shift_options(self, request, pk=None):
+        """
+        Rooms the tenant can be shifted to on `?date=YYYY-MM-DD`: same property,
+        same rent term, not under maintenance, and vacant on that date.
+        Available to Admin and Staff (staff only reach their own property's
+        tenants - get_object() runs through get_queryset()).
+        """
+        tenant = self.get_object()
+        if tenant.status != Tenant.Status.ACTIVE:
+            raise ValidationError({"detail": "Only active tenants can be shifted to another room."})
+        try:
+            shift_date = datetime.date.fromisoformat(request.query_params.get("date", ""))
+        except ValueError:
+            raise ValidationError({"detail": "A valid ?date=YYYY-MM-DD is required."})
+
+        rooms = room_shifts.eligible_rooms(tenant, shift_date)
+        return Response(
+            {
+                "date": shift_date.isoformat(),
+                "results": [
+                    {
+                        "id": str(r.pk),
+                        "number": r.number,
+                        "floor": r.floor,
+                        "room_type": r.room_type.name,
+                        "rent": r.rent,
+                        "rent_term": r.rent_term,
+                    }
+                    for r in rooms
+                ],
+            }
+        )
+
+    @action(detail=True, methods=["post"], url_path="shift-room")
+    def shift_room(self, request, pk=None):
+        """Body: {to_room, shift_date}. Shifts today/earlier happen now; future ones are scheduled."""
+        from apps.rooms.models import Room
+
+        tenant = self.get_object()
+        to_room_id = request.data.get("to_room")
+        if not to_room_id:
+            raise ValidationError({"to_room": "Select the room to shift to."})
+        try:
+            shift_date = datetime.date.fromisoformat(str(request.data.get("shift_date", "")))
+        except ValueError:
+            raise ValidationError({"shift_date": "A valid shifting date is required."})
+        try:
+            to_room = Room.objects.get(pk=to_room_id)
+        except (Room.DoesNotExist, ValueError, TypeError):
+            raise ValidationError({"to_room": "Room not found."})
+
+        room_shifts.create_shift(tenant, to_room, shift_date, user=request.user)
+
+        tenant = self.get_queryset().get(pk=tenant.pk)
+        serializer_cls = TenantSerializer if request.user.is_super_admin else TenantStaffSerializer
+        return Response(serializer_cls(tenant, context=self.get_serializer_context()).data)
+
+    @action(detail=True, methods=["post"], url_path="cancel-shift")
+    def cancel_shift(self, request, pk=None):
+        """Cancels the tenant's pending (future-dated) room shift."""
+        tenant = self.get_object()
+        room_shifts.cancel_shift(tenant)
+        tenant = self.get_queryset().get(pk=tenant.pk)
+        serializer_cls = TenantSerializer if request.user.is_super_admin else TenantStaffSerializer
+        return Response(serializer_cls(tenant, context=self.get_serializer_context()).data)
 
     @action(detail=False, methods=["get"], url_path="to-be-vacated")
     def to_be_vacated(self, request):

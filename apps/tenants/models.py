@@ -152,6 +152,17 @@ class Tenant(TimeStampedModel):
     agreed_rent = models.DecimalField(
         max_digits=10, decimal_places=2, help_text="The negotiated rent - may differ from Room.rent (listed rent)."
     )
+    first_month_rent = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text=(
+            "Optional override for the FIRST rent invoice of a monthly tenancy only. "
+            "NULL = auto-calculated from agreed rent (prorated / discounted as usual). "
+            "Every later month is unaffected and still uses agreed rent."
+        ),
+    )
     broker = models.ForeignKey(
         "brokers.Broker",
         on_delete=models.PROTECT,
@@ -247,3 +258,53 @@ class TenantDiscountPeriod(TimeStampedModel):
 
     def __str__(self):
         return f"{self.tenant} discount {self.from_month:%b %Y}-{self.to_month:%b %Y}"
+
+
+class TenantRoomShift(TimeStampedModel):
+    """
+    One room-to-room move of an active tenancy, inside the same property.
+
+    Occupancy in this app is DERIVED from `Tenant.room` (see
+    Room.get_effective_status), so completing a shift simply re-points the
+    tenant at the new room: the old room has no active tenant any more
+    (vacant) and the new one has (occupied). Invoices belong to the tenant,
+    not the room, so billing carries on untouched.
+
+    A shift dated in the future stays SCHEDULED - the tenant remains in the
+    old room - and is applied automatically on/after its date by
+    `shifts.apply_due_shifts()`. The listed-rent snapshots keep the record
+    meaningful even if either room's rent changes later.
+    """
+
+    class Status(models.TextChoices):
+        SCHEDULED = "scheduled", "Scheduled"
+        COMPLETED = "completed", "Completed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="room_shifts")
+    from_room = models.ForeignKey("rooms.Room", on_delete=models.PROTECT, related_name="shifts_out")
+    to_room = models.ForeignKey("rooms.Room", on_delete=models.PROTECT, related_name="shifts_in")
+    shift_date = models.DateField()
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.SCHEDULED)
+    from_listed_rent = models.DecimalField(max_digits=10, decimal_places=2)
+    to_listed_rent = models.DecimalField(max_digits=10, decimal_places=2)
+    shifted_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    completed_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "tenants_room_shift"
+        ordering = ["-shift_date", "-created_at"]
+        constraints = [
+            # A tenant can only have one pending move at a time.
+            models.UniqueConstraint(
+                fields=["tenant"],
+                condition=models.Q(status="scheduled"),
+                name="one_scheduled_shift_per_tenant",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.tenant} {self.from_room.number} -> {self.to_room.number} on {self.shift_date}"

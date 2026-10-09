@@ -9,13 +9,13 @@ from apps.properties.serializers import PropertyLiteSerializer
 from apps.rooms.models import Room
 from apps.rooms.serializers import RoomTypeSerializer, YearMonthField
 
-from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile, normalize_phone
+from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile, TenantRoomShift, normalize_phone
 
 
 ROOM_OCCUPIED_MESSAGE = "The room is occupied by another tenant."
 
 
-def room_is_occupied_for(room, check_in, exclude_pk=None):
+def room_is_occupied_for(room, check_in, exclude_pk=None, include_incoming_shifts=True):
     """
     True when `room` cannot take a booking starting on `check_in`.
 
@@ -33,6 +33,22 @@ def room_is_occupied_for(room, check_in, exclude_pk=None):
             return True
         if check_in is None or check_in <= other.check_out:
             return True
+
+    # A tenant already scheduled to shift INTO this room has dibs on it: without
+    # this a booking could take the room before the shifting date and the
+    # shift would then never be able to apply. (Conservative, like the rule
+    # above: it doesn't know when the new booking ends.) shifts.py does its own
+    # precise overlap check and passes include_incoming_shifts=False.
+    if include_incoming_shifts:
+        incoming = TenantRoomShift.objects.filter(
+            to_room=room, status=TenantRoomShift.Status.SCHEDULED
+        ).select_related("tenant")
+        if exclude_pk is not None:
+            incoming = incoming.exclude(tenant_id=exclude_pk)
+        for shift in incoming:
+            end = shift.tenant.check_out
+            if end is None or check_in is None or check_in <= end:
+                return True
     return False
 
 
@@ -95,18 +111,66 @@ class TenantProfileLiteSerializer(serializers.ModelSerializer):
         return obj.tenancies.count()
 
 
+class TenantRoomShiftSerializer(serializers.ModelSerializer):
+    """One room move in a tenant's history (shown in Tenant Details)."""
+
+    from_room_id = serializers.UUIDField(source="from_room.id", read_only=True)
+    from_room_number = serializers.CharField(source="from_room.number", read_only=True)
+    from_room_floor = serializers.IntegerField(source="from_room.floor", read_only=True)
+    to_room_id = serializers.UUIDField(source="to_room.id", read_only=True)
+    to_room_number = serializers.CharField(source="to_room.number", read_only=True)
+    to_room_floor = serializers.IntegerField(source="to_room.floor", read_only=True)
+    property_name = serializers.CharField(source="to_room.property.name", read_only=True)
+    shifted_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TenantRoomShift
+        fields = [
+            "id",
+            "status",
+            "shift_date",
+            "from_room_id",
+            "from_room_number",
+            "from_room_floor",
+            "to_room_id",
+            "to_room_number",
+            "to_room_floor",
+            "property_name",
+            "from_listed_rent",
+            "to_listed_rent",
+            "shifted_by_name",
+            "created_at",
+            "completed_at",
+            "cancelled_at",
+        ]
+        read_only_fields = fields
+
+    def get_shifted_by_name(self, obj):
+        user = obj.shifted_by
+        if user is None:
+            return ""
+        return user.get_full_name() or user.get_username()
+
+
 class BaseTenantSerializer(serializers.ModelSerializer):
     """Fields common to both the full and staff-restricted read serializers."""
 
     room = TenantRoomLiteSerializer(read_only=True)
     profile = TenantProfileLiteSerializer(read_only=True)
     documents = serializers.SerializerMethodField()
+    room_shifts = serializers.SerializerMethodField()
     stay_days = serializers.SerializerMethodField()
     days_until_checkout = serializers.SerializerMethodField()
     outstanding = serializers.SerializerMethodField()
 
     def get_documents(self, obj):
         return [d.name for d in obj.documents.all()]
+
+    def get_room_shifts(self, obj):
+        """Room move history, newest first (cancelled moves are noise, so they're left out)."""
+        shifts = [s for s in obj.room_shifts.all() if s.status != TenantRoomShift.Status.CANCELLED]
+        shifts.sort(key=lambda s: (s.shift_date, s.created_at), reverse=True)
+        return TenantRoomShiftSerializer(shifts, many=True).data
 
     def get_stay_days(self, obj):
         return obj.stay_days
@@ -174,12 +238,14 @@ class TenantSerializer(BaseTenantSerializer):
             "advance_received",
             "advance_pending",
             "agreed_rent",
+            "first_month_rent",
             "listed_rent",
             "rent_discount",
             "broker_name",
             "broker_is_staff",
             "status",
             "documents",
+            "room_shifts",
             "discount_periods",
             "stay_days",
             "days_until_checkout",
@@ -260,6 +326,7 @@ class TenantStaffSerializer(BaseTenantSerializer):
             "broker_is_staff",
             "status",
             "documents",
+            "room_shifts",
             "stay_days",
             "days_until_checkout",
             "outstanding",
@@ -300,6 +367,7 @@ class TenantWriteSerializer(serializers.ModelSerializer):
             "check_out",
             "advance_amount",
             "agreed_rent",
+            "first_month_rent",
             "broker_name",
             "documents",
             "discount_periods",
@@ -307,7 +375,16 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         read_only_fields = ["id"]
         # Check-out is optional: it isn't collected on the create form and
         # is added later via Edit. Explicit here so the contract is obvious.
-        extra_kwargs = {"check_out": {"required": False, "allow_null": True}}
+        # first_month_rent is optional too: null/omitted = auto-calculated.
+        extra_kwargs = {
+            "check_out": {"required": False, "allow_null": True},
+            "first_month_rent": {"required": False, "allow_null": True},
+        }
+
+    def validate_first_month_rent(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError("First month rent cannot be negative.")
+        return value
 
     def validate_broker_name(self, value):
         # Brokers are created only on the Brokers page; a booking may only
@@ -441,6 +518,22 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         old_check_in = instance.check_in
         old_check_out = instance.check_out
         old_agreed_rent = instance.agreed_rent
+        old_first_month_rent = instance.first_month_rent
+
+        # The first month's invoice can only be re-priced while nothing has
+        # been collected against it - sync_rent_schedule() never touches an
+        # invoice that already has money on it, so silently accepting the
+        # change would make the saved value disagree with what's billed.
+        if "first_month_rent" in validated_data and validated_data["first_month_rent"] != old_first_month_rent:
+            from apps.receivables.models import Payment
+
+            first_invoice = (
+                instance.payments.filter(type=Payment.Type.RENT).order_by("period_start", "due_date").first()
+            )
+            if first_invoice is not None and first_invoice.collected_amount > 0:
+                raise serializers.ValidationError(
+                    {"first_month_rent": "First month rent can't be changed after a payment has been recorded against it."}
+                )
 
         # If the phone number changed, re-resolve which person this
         # tenancy belongs to (same rule as create()).
@@ -467,6 +560,7 @@ class TenantWriteSerializer(serializers.ModelSerializer):
             instance.check_in != old_check_in
             or instance.check_out != old_check_out
             or instance.agreed_rent != old_agreed_rent
+            or instance.first_month_rent != old_first_month_rent
             or discount_periods is not None
         )
         # Only an already-approved (ACTIVE) tenancy has a rent schedule to

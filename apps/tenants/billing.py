@@ -51,7 +51,7 @@ file) is the only function that touches the database.
 import calendar
 import datetime
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from apps.common.money import round_money
@@ -224,6 +224,20 @@ def _generate_monthly_periods(check_in, check_out, agreed_rent, discount_periods
         )
         n += 1
 
+    return periods
+
+
+def apply_first_month_override(periods, first_month_rent, rent_term):
+    """
+    Replaces the amount of the FIRST rent period with `first_month_rent`
+    (monthly rooms only). Every other period is left exactly as generated,
+    so the override never leaks into month two onwards. No-op when the
+    override is None, the term isn't monthly, or there are no periods.
+    """
+    if first_month_rent is None or rent_term != MONTHLY or not periods:
+        return list(periods)
+    periods = list(periods)
+    periods[0] = replace(periods[0], amount=round_money(first_month_rent))
     return periods
 
 
@@ -444,13 +458,17 @@ def sync_rent_schedule(tenant, today=None):
     if to_delete_ids:
         Payment.objects.filter(id__in=to_delete_ids).delete()
 
-    periods = generate_rent_periods(
-        tenant.check_in,
-        tenant.check_out,
-        tenant.agreed_rent,
-        tenant.discount_periods.all(),
-        rent_term=tenant.room.rent_term,
-        bill_through=(today or datetime.date.today()) if tenant.check_out is None else None,
+    periods = apply_first_month_override(
+        generate_rent_periods(
+            tenant.check_in,
+            tenant.check_out,
+            tenant.agreed_rent,
+            tenant.discount_periods.all(),
+            rent_term=tenant.room.rent_term,
+            bill_through=(today or datetime.date.today()) if tenant.check_out is None else None,
+        ),
+        tenant.first_month_rent,
+        tenant.room.rent_term,
     )
 
     new_payments = [

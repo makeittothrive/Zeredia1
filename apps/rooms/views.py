@@ -40,6 +40,12 @@ class RoomViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         from apps.tenants.models import Tenant
+        from apps.tenants.shifts import apply_due_shifts
+
+        if self.action in ("list", "retrieve"):
+            # Apply scheduled tenant room shifts that have come due, so the
+            # occupied/vacant status shown here is current. No-op if none are due.
+            apply_due_shifts()
 
         qs = Room.objects.select_related("property", "property__group").prefetch_related(
             "assets",
