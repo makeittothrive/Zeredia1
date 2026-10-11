@@ -138,14 +138,38 @@ def _month_key(d):
     return datetime.date(d.year, d.month, 1)
 
 
-def _rate_for_period(period_start, agreed_rent, discount_periods):
+@dataclass(frozen=True)
+class RentChange:
+    """
+    A rent re-basing that takes effect part-way through a tenancy (today:
+    a room shift into a room with a different rent). Every rent period
+    that STARTS on/after `effective_date` is charged `rent` (and checked
+    against `discount_periods`) instead of the tenancy's original agreed
+    rent / discount schedule. Periods that started earlier are untouched,
+    so already-issued invoices are never re-priced.
+    """
+
+    effective_date: datetime.date
+    rent: Decimal
+    discount_periods: tuple = ()
+
+
+def _rate_for_period(period_start, agreed_rent, discount_periods, rent_changes=()):
     """
     discount_periods: iterable of objects/dicts with from_month, to_month
     (both the 1st of a calendar month) and discounted_rent. The period
     is discounted if the calendar month it *starts* in falls within any
     window. This is independent of rent_term - a daily or weekly rent
     period is still checked against the calendar month it starts in.
+
+    rent_changes: optional RentChange list. The latest change whose
+    effective_date is on/before `period_start` replaces both the base rent
+    and the discount schedule for that period.
     """
+    for change in sorted(rent_changes, key=lambda c: c.effective_date):
+        if change.effective_date <= period_start:
+            agreed_rent = change.rent
+            discount_periods = change.discount_periods
     month = _month_key(period_start)
     for dp in discount_periods:
         from_month = getattr(dp, "from_month", None) or dp["from_month"]
@@ -168,7 +192,7 @@ def _monthly_due_date(period_start):
     return max(period_start, fifth)
 
 
-def _generate_monthly_periods(check_in, check_out, agreed_rent, discount_periods, bill_through):
+def _generate_monthly_periods(check_in, check_out, agreed_rent, discount_periods, bill_through, rent_changes=()):
     """Monthly rent billed up front - see the module docstring for the rules."""
     open_ended = check_out is None
     if open_ended and bill_through is None:
@@ -187,7 +211,7 @@ def _generate_monthly_periods(check_in, check_out, agreed_rent, discount_periods
         elif period_start >= check_out:
             break
 
-        rate, discounted = _rate_for_period(period_start, agreed_rent, discount_periods)
+        rate, discounted = _rate_for_period(period_start, agreed_rent, discount_periods, rent_changes)
         unit_days = _unit_length_days(period_start, MONTHLY)
         due_date = _monthly_due_date(period_start)
 
@@ -241,7 +265,9 @@ def apply_first_month_override(periods, first_month_rent, rent_term):
     return periods
 
 
-def generate_rent_periods(check_in, check_out, agreed_rent, discount_periods=(), rent_term=MONTHLY, bill_through=None):
+def generate_rent_periods(
+    check_in, check_out, agreed_rent, discount_periods=(), rent_term=MONTHLY, bill_through=None, rent_changes=()
+):
     """
     Returns the full ordered list of RentPeriod objects for a tenancy,
     from check_in to check_out, cycling by `rent_term` (defaults to
@@ -266,12 +292,18 @@ def generate_rent_periods(check_in, check_out, agreed_rent, discount_periods=(),
     reaching the end of a tenancy that hasn't ended. If check_out is
     None and bill_through is also None there is nothing to bill up to,
     so no schedule is generated.
+
+    `rent_changes` (optional list of RentChange) re-bases the rent mid-
+    tenancy - used by room shifts into a room with a different rent. See
+    RentChange / _rate_for_period.
     """
     if rent_term not in (DAILY, WEEKLY, MONTHLY):
         rent_term = MONTHLY
 
     if rent_term == MONTHLY:
-        return _generate_monthly_periods(check_in, check_out, agreed_rent, list(discount_periods), bill_through)
+        return _generate_monthly_periods(
+            check_in, check_out, agreed_rent, list(discount_periods), bill_through, list(rent_changes)
+        )
 
     open_ended = check_out is None
     if open_ended:
@@ -282,6 +314,7 @@ def generate_rent_periods(check_in, check_out, agreed_rent, discount_periods=(),
         horizon = check_out
 
     discount_periods = list(discount_periods)
+    rent_changes = list(rent_changes)
     periods = []
     n = 0
     while True:
@@ -295,7 +328,7 @@ def generate_rent_periods(check_in, check_out, agreed_rent, discount_periods=(),
         if period_start >= horizon:
             break
 
-        rate, discounted = _rate_for_period(period_start, agreed_rent, discount_periods)
+        rate, discounted = _rate_for_period(period_start, agreed_rent, discount_periods, rent_changes)
         # True except for a first period that started mid-month/mid-week -
         # every other monthly/weekly period is, by construction, a full
         # calendar unit. Daily periods have no smaller unit to misalign to.
@@ -408,6 +441,48 @@ def _payment_month(payment):
     return None
 
 
+def shift_rent_change(shift):
+    """RentChange for one TenantRoomShift, or None for a legacy shift that never recorded a rent."""
+    if shift.new_rent is None:
+        return None
+    discounts = []
+    for d in shift.discount_periods or []:
+        discounts.append(
+            {
+                "from_month": datetime.date.fromisoformat(d["from_month"]),
+                "to_month": datetime.date.fromisoformat(d["to_month"]),
+                "discounted_rent": Decimal(str(d["discounted_rent"])),
+            }
+        )
+    return RentChange(shift.shift_date, shift.new_rent, tuple(discounts))
+
+
+def rent_changes_for(tenant, extra=()):
+    """
+    Rent re-basings that apply to `tenant`: one per non-cancelled room shift
+    (scheduled ones are included, so a future-dated move is already priced in
+    the schedule). `extra` lets the shift preview add a hypothetical one.
+    """
+    changes = []
+    for shift in tenant.room_shifts.all():
+        if shift.status == "cancelled":
+            continue
+        change = shift_rent_change(shift)
+        if change is not None:
+            changes.append(change)
+    changes.extend(extra)
+    return changes
+
+
+def rent_in_effect(tenant, on_date):
+    """Base rent (before month discounts) charged for periods starting on `on_date`."""
+    rent = tenant.agreed_rent
+    for change in sorted(rent_changes_for(tenant), key=lambda c: c.effective_date):
+        if change.effective_date <= on_date:
+            rent = change.rent
+    return rent
+
+
 def sync_rent_schedule(tenant, today=None):
     """
     Creates/rebuilds the rent-invoice schedule (Payment rows of
@@ -445,18 +520,18 @@ def sync_rent_schedule(tenant, today=None):
 
     kept_due_dates = set()
     kept_months = set()
-    to_delete_ids = []
+    unpaid_payments = []
     for payment in existing_rent_payments:
-        if payment.collected_amount > 0:
+        # An invoice with money on it - or a bad debt recorded / approved against
+        # it - is part of the books and must never be deleted and re-created.
+        has_live_bad_debt = any(b.status != "rejected" for b in payment.bad_debts.all())
+        if payment.collected_amount > 0 or has_live_bad_debt:
             kept_due_dates.add(payment.due_date)
             month = _payment_month(payment)
             if month:
                 kept_months.add(month)
         else:
-            to_delete_ids.append(payment.id)
-
-    if to_delete_ids:
-        Payment.objects.filter(id__in=to_delete_ids).delete()
+            unpaid_payments.append(payment)
 
     periods = apply_first_month_override(
         generate_rent_periods(
@@ -466,30 +541,66 @@ def sync_rent_schedule(tenant, today=None):
             tenant.discount_periods.all(),
             rent_term=tenant.room.rent_term,
             bill_through=(today or datetime.date.today()) if tenant.check_out is None else None,
+            rent_changes=rent_changes_for(tenant),
         ),
         tenant.first_month_rent,
         tenant.room.rent_term,
     )
 
-    new_payments = [
-        Payment(
-            tenant=tenant,
-            type=Payment.Type.RENT,
-            amount=period.amount,
-            due_date=period.due_date,
-            period_label=period.label,
-            period_start=period.period_start,
-        )
+    # A period already paid (fully or partly) is never billed again.
+    # Matched by calendar month as well as due date, because monthly
+    # due dates moved from "1st of next month" to "5th of the same
+    # month" and invoices paid under the old rule must still count.
+    wanted_periods = [
+        period
         for period in periods
-        # A period already paid (fully or partly) is never billed again.
-        # Matched by calendar month as well as due date, because monthly
-        # due dates moved from "1st of next month" to "5th of the same
-        # month" and invoices paid under the old rule must still count.
         if period.due_date not in kept_due_dates
         and (period.period_start.year, period.period_start.month) not in kept_months
     ]
-    if new_payments:
-        Payment.objects.bulk_create(new_payments)
+
+    # Reuse (update in place) every unpaid invoice that still has a matching
+    # period, so its id stays stable. Deleting and re-creating them on every
+    # sync made ids go stale between a list read and a record-payment call
+    # ("No Payment matches the given query"). Only invoices with no matching
+    # period any more are deleted, and only genuinely new periods are created.
+    unpaid_by_due = {}
+    for payment in unpaid_payments:
+        unpaid_by_due.setdefault(payment.due_date, []).append(payment)
+
+    to_create = []
+    to_update = []
+    for period in wanted_periods:
+        bucket = unpaid_by_due.get(period.due_date)
+        if bucket:
+            payment = bucket.pop(0)
+            if (
+                payment.amount != period.amount
+                or payment.period_label != period.label
+                or payment.period_start != period.period_start
+            ):
+                payment.amount = period.amount
+                payment.period_label = period.label
+                payment.period_start = period.period_start
+                to_update.append(payment)
+        else:
+            to_create.append(
+                Payment(
+                    tenant=tenant,
+                    type=Payment.Type.RENT,
+                    amount=period.amount,
+                    due_date=period.due_date,
+                    period_label=period.label,
+                    period_start=period.period_start,
+                )
+            )
+
+    to_delete_ids = [payment.id for bucket in unpaid_by_due.values() for payment in bucket]
+    if to_delete_ids:
+        Payment.objects.filter(id__in=to_delete_ids).delete()
+    if to_update:
+        Payment.objects.bulk_update(to_update, ["amount", "period_label", "period_start"])
+    if to_create:
+        Payment.objects.bulk_create(to_create)
 
 
 # =============================================================================

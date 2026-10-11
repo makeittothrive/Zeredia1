@@ -9,6 +9,7 @@ from apps.properties.serializers import PropertyLiteSerializer
 from apps.rooms.models import Room
 from apps.rooms.serializers import RoomTypeSerializer, YearMonthField
 
+from apps.common.rbac import can_see_tenant_financials
 from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile, TenantRoomShift, normalize_phone
 
 
@@ -122,6 +123,8 @@ class TenantRoomShiftSerializer(serializers.ModelSerializer):
     to_room_floor = serializers.IntegerField(source="to_room.floor", read_only=True)
     property_name = serializers.CharField(source="to_room.property.name", read_only=True)
     shifted_by_name = serializers.SerializerMethodField()
+    # Stored as 'YYYY-MM-01'; sent as 'YYYY-MM' like every other discount period.
+    discount_periods = serializers.SerializerMethodField()
 
     class Meta:
         model = TenantRoomShift
@@ -138,12 +141,25 @@ class TenantRoomShiftSerializer(serializers.ModelSerializer):
             "property_name",
             "from_listed_rent",
             "to_listed_rent",
+            "new_rent",
+            "discount_periods",
             "shifted_by_name",
             "created_at",
             "completed_at",
             "cancelled_at",
         ]
         read_only_fields = fields
+
+    def get_discount_periods(self, obj):
+        return [
+            {
+                "from_month": d["from_month"][:7],
+                "to_month": d["to_month"][:7],
+                "discounted_rent": d["discounted_rent"],
+                "note": d.get("note", ""),
+            }
+            for d in (obj.discount_periods or [])
+        ]
 
     def get_shifted_by_name(self, obj):
         user = obj.shifted_by
@@ -197,8 +213,9 @@ class BaseTenantSerializer(serializers.ModelSerializer):
             collected = sum((t.amount for t in p.transactions.all()), Decimal("0"))
             # Whole-number balance (see common.money.round_money) - same
             # rule as Payment.balance, so a leftover of a few fils never
-            # counts as an unpaid invoice / blocks check-out.
-            bal = round_money(p.amount - collected)
+            # counts as an unpaid invoice / blocks check-out. Approved bad
+            # debt is written off, so it is no longer owed.
+            bal = round_money(p.amount - collected - p.written_off_amount)
             if bal > 0:
                 balance += bal
                 count += 1
@@ -216,6 +233,7 @@ class TenantSerializer(BaseTenantSerializer):
     discount_periods = TenantDiscountPeriodSerializer(many=True, read_only=True)
     listed_rent = serializers.DecimalField(source="room.rent", max_digits=10, decimal_places=2, read_only=True)
     rent_discount = serializers.SerializerMethodField()
+    current_rent = serializers.SerializerMethodField()
     advance_returned = serializers.SerializerMethodField()
     advance_received = serializers.SerializerMethodField()
     advance_pending = serializers.SerializerMethodField()
@@ -241,6 +259,7 @@ class TenantSerializer(BaseTenantSerializer):
             "first_month_rent",
             "listed_rent",
             "rent_discount",
+            "current_rent",
             "broker_name",
             "broker_is_staff",
             "status",
@@ -257,6 +276,12 @@ class TenantSerializer(BaseTenantSerializer):
 
     def get_rent_discount(self, obj):
         return obj.rent_discount
+
+    def get_current_rent(self, obj):
+        """Base rent in effect today: agreed rent, or the new room's rent once a shift has taken effect."""
+        from .billing import rent_in_effect
+
+        return rent_in_effect(obj, datetime.date.today())
 
     def get_advance_received(self, obj):
         """
@@ -530,7 +555,10 @@ class TenantWriteSerializer(serializers.ModelSerializer):
             first_invoice = (
                 instance.payments.filter(type=Payment.Type.RENT).order_by("period_start", "due_date").first()
             )
-            if first_invoice is not None and first_invoice.collected_amount > 0:
+            if first_invoice is not None and (
+                first_invoice.collected_amount > 0
+                or first_invoice.bad_debts.exclude(status="rejected").exists()
+            ):
                 raise serializers.ValidationError(
                     {"first_month_rent": "First month rent can't be changed after a payment has been recorded against it."}
                 )
@@ -600,6 +628,6 @@ class TenantWriteSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         request = self.context.get("request")
-        if request and request.user.is_super_admin:
+        if request and can_see_tenant_financials(request.user):
             return TenantSerializer(instance, context=self.context).data
         return TenantStaffSerializer(instance, context=self.context).data

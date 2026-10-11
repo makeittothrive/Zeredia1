@@ -38,6 +38,9 @@ class PaymentSerializer(serializers.ModelSerializer):
     approved_collected_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     approved_balance = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     pending_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    # Bad debt: approved = written off the balance (not income); pending = awaiting admin approval.
+    bad_debt_amount = serializers.DecimalField(source="written_off_amount", max_digits=10, decimal_places=2, read_only=True)
+    pending_bad_debt_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     status = serializers.CharField(source="computed_status", read_only=True)
 
     class Meta:
@@ -55,6 +58,8 @@ class PaymentSerializer(serializers.ModelSerializer):
             "approved_collected_amount",
             "approved_balance",
             "pending_amount",
+            "bad_debt_amount",
+            "pending_bad_debt_amount",
             "status",
             "created_at",
             "updated_at",

@@ -2,7 +2,7 @@ import datetime
 import unittest
 from decimal import Decimal
 
-from apps.tenants.billing import apply_first_month_override, generate_rent_periods
+from apps.tenants.billing import RentChange, apply_first_month_override, generate_rent_periods
 
 D = datetime.date
 
@@ -73,6 +73,59 @@ class FirstMonthOverrideTests(unittest.TestCase):
 
     def test_no_periods_is_fine(self):
         self.assertEqual(apply_first_month_override([], Decimal(5), "monthly"), [])
+
+
+class RentChangeAfterShiftTests(unittest.TestCase):
+    """A room shift re-bases the rent for periods STARTING on/after the shifting date."""
+
+    def amounts(self, ps):
+        return [(p.period_start, p.amount, p.discounted) for p in ps]
+
+    def test_periods_before_shift_keep_old_rent_and_later_ones_use_new_rent(self):
+        change = RentChange(D(2026, 11, 15), Decimal(2000))
+        ps = generate_rent_periods(D(2026, 10, 1), D(2027, 1, 31), Decimal(1500), rent_term="monthly", rent_changes=[change])
+        # Oct + Nov started before the 15th Nov shift -> old rent; Dec, Jan -> new rent.
+        self.assertEqual([p.amount for p in ps], [Decimal(1500), Decimal(1500), Decimal(2000), Decimal(2000)])
+
+    def test_shift_on_the_1st_applies_to_that_month(self):
+        change = RentChange(D(2026, 11, 1), Decimal(2000))
+        ps = generate_rent_periods(D(2026, 10, 1), D(2026, 12, 31), Decimal(1500), rent_term="monthly", rent_changes=[change])
+        self.assertEqual([p.amount for p in ps], [Decimal(1500), Decimal(2000), Decimal(2000)])
+
+    def test_shift_discount_replaces_original_discounts_after_the_shift(self):
+        old_disc = [{"from_month": D(2026, 10, 1), "to_month": D(2026, 12, 1), "discounted_rent": Decimal(1000)}]
+        new_disc = ({"from_month": D(2027, 1, 1), "to_month": D(2027, 1, 1), "discounted_rent": Decimal(1800)},)
+        change = RentChange(D(2026, 12, 1), Decimal(2000), new_disc)
+        ps = generate_rent_periods(
+            D(2026, 10, 1), D(2027, 2, 28), Decimal(1500), old_disc, rent_term="monthly", rent_changes=[change]
+        )
+        self.assertEqual(
+            self.amounts(ps),
+            [
+                (D(2026, 10, 1), Decimal(1000), True),   # original discount
+                (D(2026, 11, 1), Decimal(1000), True),   # original discount
+                (D(2026, 12, 1), Decimal(2000), False),  # new rent; old Dec discount no longer applies
+                (D(2027, 1, 1), Decimal(1800), True),    # discount on the new rent
+                (D(2027, 2, 1), Decimal(2000), False),
+            ],
+        )
+
+    def test_no_changes_is_identical_to_before(self):
+        a = generate_rent_periods(D(2026, 10, 7), D(2026, 12, 31), Decimal(1000), rent_term="monthly")
+        b = generate_rent_periods(D(2026, 10, 7), D(2026, 12, 31), Decimal(1000), rent_term="monthly", rent_changes=[])
+        self.assertEqual(a, b)
+
+    def test_weekly_periods_use_the_rent_of_the_week_they_start_in(self):
+        change = RentChange(D(2026, 10, 19), Decimal(900))
+        ps = generate_rent_periods(D(2026, 10, 5), D(2026, 11, 2), Decimal(700), rent_term="weekly", rent_changes=[change])
+        self.assertEqual([p.amount for p in ps], [Decimal(700), Decimal(700), Decimal(900), Decimal(900)])
+
+    def test_open_ended_monthly_picks_up_new_rent_for_current_month(self):
+        change = RentChange(D(2026, 10, 1), Decimal(2000))
+        ps = generate_rent_periods(
+            D(2026, 8, 1), None, Decimal(1500), rent_term="monthly", bill_through=D(2026, 10, 10), rent_changes=[change]
+        )
+        self.assertEqual([p.amount for p in ps], [Decimal(1500), Decimal(1500), Decimal(2000)])
 
 
 if __name__ == "__main__":

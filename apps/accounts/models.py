@@ -54,3 +54,26 @@ class User(AbstractUser):
 
     def __str__(self):
         return f"{self.username} ({self.get_role_display()})"
+
+
+class RolePermission(models.Model):
+    """
+    One granted permission code for a designation (User.role).
+
+    Permissions are per designation, not per user: every staff user shares the
+    rows with role="staff". Super admins are never stored here (they always
+    have everything). Codes are defined in apps.common.rbac.CATALOG.
+    """
+
+    role = models.CharField(max_length=20, choices=User.Roles.choices)
+    code = models.CharField(max_length=64)
+
+    class Meta:
+        db_table = "accounts_role_permission"
+        ordering = ["role", "code"]
+        constraints = [
+            models.UniqueConstraint(fields=["role", "code"], name="uniq_role_permission"),
+        ]
+
+    def __str__(self):
+        return f"{self.role}: {self.code}"

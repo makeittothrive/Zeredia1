@@ -109,7 +109,7 @@ class DashboardSummaryView(APIView):
         # view resilient if receivables is ever removed/disabled.
         from apps.receivables.models import Payment
 
-        payments_qs = Payment.objects.select_related("tenant", "tenant__room").prefetch_related("transactions")
+        payments_qs = Payment.objects.select_related("tenant", "tenant__room").prefetch_related("transactions", "bad_debts")
         if not user.is_super_admin:
             payments_qs = payments_qs.filter(tenant__room__property_id=user.property_id)
             payload["overdue_count"] = sum(1 for p in payments_qs if p.computed_status == "overdue")
@@ -206,9 +206,12 @@ class DashboardSummaryView(APIView):
             )
             # Only approved money counts; pending bank payments wait for reconciliation.
             paid = sum((t.amount for t in p.transactions.all() if t.is_approved), Decimal("0"))
-            row["total"] += p.amount
+            # Approved bad debt is written off: it shrinks what is still owed (so Total - Collected
+            # = Outstanding keeps holding) but is never counted as collected.
+            written_off = p.written_off_amount
+            row["total"] += p.amount - written_off
             row["collected"] += paid
-            if round_money(p.amount - paid) > 0:
+            if round_money(p.amount - written_off - paid) > 0:
                 row["unpaid_count"] += 1
 
         this_month_by_property = []
@@ -241,6 +244,15 @@ class DashboardSummaryView(APIView):
         )
         advance_returned_total = sum(e.amount for e in expenses if e.category.is_advance_return)
         advance_held = advance_received - advance_returned_total
+
+        # Bad Debt = APPROVED write-offs only (all-time). Pending and rejected
+        # entries are ignored. It is not income and not an expense - just money
+        # that was owed and will never be collected.
+        approved_bad_debts = [
+            b for p in payments for b in p.bad_debts.all() if b.status == "approved"
+        ]
+        bad_debt_total = sum((b.amount for b in approved_bad_debts), Decimal("0"))
+        bad_debt_count = len({b.payment_id for b in approved_bad_debts})
 
         # Advance summary (all-time, same basis as Advance Held): deposit
         # cash received, deposits refunded, and the net still held - both
@@ -303,6 +315,7 @@ class DashboardSummaryView(APIView):
             "net_revenue": gross_collected - operational_expenses,
             "overdue": {"amount": overdue_amount, "count": len(overdue_payments)},
             "advance_held": advance_held,
+            "bad_debt": {"amount": bad_debt_total, "count": bad_debt_count},
             "advance_summary": {
                 "advance": advance_total,
                 "advance_return": advance_return_total,

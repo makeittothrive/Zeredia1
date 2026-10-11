@@ -12,6 +12,7 @@ from rest_framework.response import Response
 
 from apps.common.money import round_money
 from apps.common.permissions import IsSuperAdmin
+from apps.common.rbac import can_see_tenant_financials
 
 from .history import (
     HistoryPagination,
@@ -67,6 +68,7 @@ class TenantViewSet(viewsets.ModelViewSet):
             # both hops means it reads transactions in Python instead of
             # firing a `.transactions.aggregate()` query per payment.
             "payments__transactions",
+            "payments__bad_debts",
             # Backs BaseTenantSerializer.get_room_shifts() (Tenant Details).
             "room_shifts__from_room",
             "room_shifts__to_room__property",
@@ -98,9 +100,9 @@ class TenantViewSet(viewsets.ModelViewSet):
 
     def get_serializer_class(self):
         if self.action in ("history", "history_detail"):
-            return TenantHistorySerializer if self.request.user.is_super_admin else TenantHistoryStaffSerializer
+            return TenantHistorySerializer if can_see_tenant_financials(self.request.user) else TenantHistoryStaffSerializer
         if self.action in ("list", "retrieve", "to_be_vacated"):
-            return TenantSerializer if self.request.user.is_super_admin else TenantStaffSerializer
+            return TenantSerializer if can_see_tenant_financials(self.request.user) else TenantStaffSerializer
         return TenantWriteSerializer
 
     def get_permissions(self):
@@ -414,7 +416,8 @@ class TenantViewSet(viewsets.ModelViewSet):
     def shift_options(self, request, pk=None):
         """
         Rooms the tenant can be shifted to on `?date=YYYY-MM-DD`: same property,
-        same rent term, not under maintenance, and vacant on that date.
+        same rent term (the rent AMOUNT may differ), not under maintenance, and
+        vacant on that date.
         Available to Admin and Staff (staff only reach their own property's
         tenants - get_object() runs through get_queryset()).
         """
@@ -462,11 +465,49 @@ class TenantViewSet(viewsets.ModelViewSet):
         except (Room.DoesNotExist, ValueError, TypeError):
             raise ValidationError({"to_room": "Room not found."})
 
-        room_shifts.create_shift(tenant, to_room, shift_date, user=request.user)
+        room_shifts.create_shift(
+            tenant, to_room, shift_date, user=request.user, discount_periods=request.data.get("discount_periods")
+        )
 
         tenant = self.get_queryset().get(pk=tenant.pk)
-        serializer_cls = TenantSerializer if request.user.is_super_admin else TenantStaffSerializer
+        serializer_cls = TenantSerializer if can_see_tenant_financials(request.user) else TenantStaffSerializer
         return Response(serializer_cls(tenant, context=self.get_serializer_context()).data)
+
+    @action(detail=True, methods=["post"], url_path="shift-preview")
+    def shift_preview(self, request, pk=None):
+        """
+        Body: {to_room, shift_date, discount_periods?}. Read-only preview of the
+        rent after the shift (same billing engine as the real schedule): the
+        current vs new rent and the upcoming invoice amounts. Creates nothing.
+        Admin and Staff (staff only reach their own property's tenants).
+        """
+        from apps.rooms.models import Room
+
+        tenant = self.get_object()
+        to_room_id = request.data.get("to_room")
+        if not to_room_id:
+            raise ValidationError({"to_room": "Select the room to shift to."})
+        try:
+            shift_date = datetime.date.fromisoformat(str(request.data.get("shift_date", "")))
+        except ValueError:
+            raise ValidationError({"shift_date": "A valid shifting date is required."})
+        try:
+            to_room = Room.objects.get(pk=to_room_id)
+        except (Room.DoesNotExist, ValueError, TypeError):
+            raise ValidationError({"to_room": "Room not found."})
+
+        data = room_shifts.preview_shift(
+            tenant, to_room, shift_date, discount_periods=request.data.get("discount_periods")
+        )
+        if not can_see_tenant_financials(request.user):
+            # The tenant's current/agreed rent is a restricted figure for staff
+            # (same rule as TenantStaffSerializer) - they only see what the new
+            # room will charge.
+            for key in ("current_rent", "difference"):
+                data.pop(key, None)
+            for period in data["periods"]:
+                period.pop("old_amount", None)
+        return Response(data)
 
     @action(detail=True, methods=["post"], url_path="cancel-shift")
     def cancel_shift(self, request, pk=None):
@@ -474,7 +515,7 @@ class TenantViewSet(viewsets.ModelViewSet):
         tenant = self.get_object()
         room_shifts.cancel_shift(tenant)
         tenant = self.get_queryset().get(pk=tenant.pk)
-        serializer_cls = TenantSerializer if request.user.is_super_admin else TenantStaffSerializer
+        serializer_cls = TenantSerializer if can_see_tenant_financials(request.user) else TenantStaffSerializer
         return Response(serializer_cls(tenant, context=self.get_serializer_context()).data)
 
     @action(detail=False, methods=["get"], url_path="to-be-vacated")
@@ -501,7 +542,7 @@ class TenantViewSet(viewsets.ModelViewSet):
         if property_id and request.user.is_super_admin:
             qs = qs.filter(room__property_id=property_id)
 
-        serializer_cls = TenantSerializer if request.user.is_super_admin else TenantStaffSerializer
+        serializer_cls = TenantSerializer if can_see_tenant_financials(request.user) else TenantStaffSerializer
         serializer = serializer_cls(qs, many=True, context=self.get_serializer_context())
         return Response({"count": qs.count(), "results": serializer.data})
 
@@ -542,6 +583,6 @@ class TenantViewSet(viewsets.ModelViewSet):
         """
         tenant = self.get_object()
         data = dict(self.get_serializer(tenant).data)
-        if request.user.is_super_admin:
+        if can_see_tenant_financials(request.user):
             data.update(history_financial_extras(tenant))
         return Response(data)

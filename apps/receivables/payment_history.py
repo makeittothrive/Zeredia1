@@ -57,7 +57,7 @@ def _collected(payment):
 def _payment_status(payment):
     """Mirrors Payment.computed_status but reads the prefetched transactions."""
     collected = _collected(payment)
-    if round_money(payment.amount - collected) <= 0:
+    if round_money(payment.amount - collected - payment.written_off_amount) <= 0:
         return "paid"
     if collected > 0:
         return "partial"
@@ -91,7 +91,7 @@ class PaymentHistoryPagination(PageNumberPagination):
 def _scoped_payment_queryset(user):
     qs = Payment.objects.select_related(
         "tenant", "tenant__profile", "tenant__room", "tenant__room__property"
-    ).prefetch_related("transactions")
+    ).prefetch_related("transactions", "bad_debts")
     if not user.is_super_admin:
         qs = qs.filter(tenant__room__property_id=user.property_id) if user.property_id else qs.none()
     return qs
@@ -238,7 +238,7 @@ class PaymentHistoryPaymentSerializer(serializers.ModelSerializer):
         return _collected(obj)
 
     def get_balance(self, obj):
-        return round_money(obj.amount - _collected(obj))
+        return round_money(obj.amount - _collected(obj) - obj.written_off_amount)
 
     def get_status(self, obj):
         return _payment_status(obj)
@@ -290,7 +290,7 @@ def build_customer_detail(request, key):
     payments = (
         Payment.objects.filter(tenant_id__in=tenant_ids)
         .select_related("tenant", "tenant__room", "tenant__room__property")
-        .prefetch_related("transactions")
+        .prefetch_related("transactions", "bad_debts")
         .order_by("-due_date", "-created_at")
     )
     advance_returns = (

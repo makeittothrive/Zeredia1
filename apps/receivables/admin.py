@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
+from .models import BadDebt, CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
 
 
 class PaymentTransactionInline(admin.TabularInline):
@@ -30,3 +30,11 @@ class CustomIncomeCategoryAdmin(admin.ModelAdmin):
 class CustomIncomeAdmin(admin.ModelAdmin):
     list_display = ("category", "property", "amount", "method", "date")
     list_filter = ("category", "property", "method")
+
+
+
+@admin.register(BadDebt)
+class BadDebtAdmin(admin.ModelAdmin):
+    list_display = ("payment", "amount", "date", "status", "recorded_by", "decided_by")
+    list_filter = ("status",)
+    search_fields = ("payment__tenant__full_name", "note")

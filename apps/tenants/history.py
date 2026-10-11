@@ -22,6 +22,7 @@ from apps.brokers.models import BrokerSettings
 from apps.common.money import round_money
 from apps.receivables.models import Payment, PaymentTransaction
 
+from apps.common.rbac import can_see_tenant_financials
 from .models import Tenant
 from .serializers import TenantSerializer, TenantStaffSerializer
 
@@ -74,7 +75,7 @@ class TenantHistoryFilter(django_filters.FilterSet):
         )
         # ID numbers are hidden from staff everywhere else, so staff can't
         # search by them either (that would leak whether a number exists).
-        if self.request is not None and self.request.user.is_super_admin:
+        if self.request is not None and can_see_tenant_financials(self.request.user):
             cond |= Q(id_number__icontains=value)
         return queryset.filter(cond)
 
@@ -172,11 +173,11 @@ class HistoryPaymentSerializer(serializers.ModelSerializer):
         return _collected(obj)
 
     def get_balance(self, obj):
-        return round_money(obj.amount - _collected(obj))
+        return round_money(obj.amount - _collected(obj) - obj.written_off_amount)
 
     def get_status(self, obj):
         collected = _collected(obj)
-        if round_money(obj.amount - collected) <= 0:
+        if round_money(obj.amount - collected - obj.written_off_amount) <= 0:
             return "paid"
         if collected > 0:
             return "partial"

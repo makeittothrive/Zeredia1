@@ -306,9 +306,10 @@ def build_range_report(*, user, date_from, date_to, property_=None):
     )
 
     period_payments = list(
-        payments_qs.filter(due_date__gte=date_from, due_date__lte=date_to).prefetch_related("transactions")
+        payments_qs.filter(due_date__gte=date_from, due_date__lte=date_to).prefetch_related("transactions", "bad_debts")
     )
-    receivables_total = sum((p.amount for p in period_payments), ZERO)
+    # Net of approved bad debt (written off) - it is neither collected nor still owed.
+    receivables_total = sum((p.amount - p.written_off_amount for p in period_payments), ZERO)
     receivables_collected = sum((p.approved_collected_amount for p in period_payments), ZERO)
 
     # --- Per-property breakdown table (super_admin sees every row; staff sees their single row) ---

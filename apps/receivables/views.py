@@ -13,7 +13,7 @@ from rest_framework.views import APIView
 from apps.common.approval import approval_fields_for
 from apps.common.permissions import IsSuperAdmin, IsSuperAdminOrReadOnly, ScopedToOwnProperty
 
-from .models import CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
+from .models import BadDebt, CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
 from .serializers import (
     CustomIncomeCategorySerializer,
     CustomIncomeSerializer,
@@ -30,6 +30,32 @@ def _parse_amount(raw, field_name="amount"):
     if amount <= 0:
         raise ValidationError({field_name: "Must be greater than zero."})
     return amount
+
+
+METHODS = ("cash", "bank", "bad_debt")
+
+
+def _record_bad_debt(payment, amount, date, note, user):
+    """
+    Records a BAD DEBT against `payment` (caller holds the row lock). Nothing is
+    collected and the balance does not drop yet - an admin must approve it on
+    the Bad Debt page first. Amounts already awaiting approval are reserved, so
+    the same balance can't be written off twice.
+    """
+    if payment.type != Payment.Type.RENT:
+        raise ValidationError({"method": "Bad debt can only be recorded against rent payments."})
+    available = payment.balance - payment.pending_bad_debt_amount
+    if amount > available:
+        raise ValidationError(
+            {"amount": f"Exceeds the remaining balance of {available} (amounts already awaiting bad-debt approval are excluded)."}
+        )
+    return BadDebt.objects.create(
+        payment=payment,
+        amount=amount,
+        date=date,
+        note=(note or "").strip()[:255],
+        recorded_by=user if getattr(user, "is_authenticated", False) else None,
+    )
 
 
 class PaymentViewSet(viewsets.ModelViewSet):
@@ -124,7 +150,7 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
         qs = Payment.objects.select_related(
             "tenant", "tenant__room", "tenant__room__property"
-        ).prefetch_related("transactions")
+        ).prefetch_related("transactions", "bad_debts")
         if not self.request.user.is_super_admin:
             qs = qs.filter(tenant__room__property_id=self.request.user.property_id)
         status_param = self.request.query_params.get("status")
@@ -146,6 +172,10 @@ class PaymentViewSet(viewsets.ModelViewSet):
         fully-unpaid invoice should still delete cleanly - so this has to
         be enforced here rather than by the DB.)"""
         payment = self.get_object()
+        if payment.bad_debts.exclude(status=BadDebt.Status.REJECTED).exists():
+            raise ValidationError(
+                {"detail": "Cannot delete this receivable - it has a bad-debt entry recorded against it."}
+            )
         if payment.transactions.exists():
             raise ValidationError(
                 {
@@ -163,8 +193,8 @@ class PaymentViewSet(viewsets.ModelViewSet):
         amount = _parse_amount(request.data.get("amount"))
         method = request.data.get("method")
         date = request.data.get("date")
-        if method not in ("cash", "bank"):
-            raise ValidationError({"method": "Must be 'cash' or 'bank'."})
+        if method not in METHODS:
+            raise ValidationError({"method": "Must be 'cash', 'bank' or 'bad_debt'."})
         if not date:
             raise ValidationError({"date": "This field is required."})
 
@@ -176,15 +206,18 @@ class PaymentViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             payment = Payment.objects.select_for_update().get(pk=payment.pk)
             balance = payment.balance
-            if amount > balance:
-                raise ValidationError({"amount": f"Exceeds the remaining balance of {balance}."})
-            PaymentTransaction.objects.create(
-                payment=payment,
-                amount=amount,
-                method=method,
-                date=date,
-                **approval_fields_for(method, request.data.get("transaction_number", "")),
-            )
+            if method == "bad_debt":
+                _record_bad_debt(payment, amount, date, request.data.get("note"), request.user)
+            else:
+                if amount > balance:
+                    raise ValidationError({"amount": f"Exceeds the remaining balance of {balance}."})
+                PaymentTransaction.objects.create(
+                    payment=payment,
+                    amount=amount,
+                    method=method,
+                    date=date,
+                    **approval_fields_for(method, request.data.get("transaction_number", "")),
+                )
 
         payment.refresh_from_db()
         return Response(PaymentSerializer(payment, context=self.get_serializer_context()).data)
@@ -219,8 +252,8 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
         if not room_id:
             raise ValidationError({"room": "This field is required."})
-        if method not in ("cash", "bank"):
-            raise ValidationError({"method": "Must be 'cash' or 'bank'."})
+        if method not in METHODS:
+            raise ValidationError({"method": "Must be 'cash', 'bank' or 'bad_debt'."})
         if not date:
             raise ValidationError({"date": "This field is required."})
         if not entries:
@@ -241,6 +274,10 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
                 amount = _parse_amount(entry.get("amount"), field_name="entries.amount")
                 balance = payment.balance
+                if method == "bad_debt":
+                    _record_bad_debt(payment, amount, date, request.data.get("note"), request.user)
+                    updated_payments.append(payment)
+                    continue
                 if amount > balance:
                     raise ValidationError(
                         {"entries": f"Amount for payment {payment_id} exceeds its remaining balance of {balance}."}
@@ -311,7 +348,7 @@ class ReceivablesSummaryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        payments = Payment.objects.prefetch_related("transactions").all()
+        payments = Payment.objects.prefetch_related("transactions", "bad_debts").all()
         custom_income = CustomIncome.objects.approved()
         if not request.user.is_super_admin:
             payments = payments.filter(tenant__room__property_id=request.user.property_id)

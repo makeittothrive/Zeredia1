@@ -1,5 +1,7 @@
 import datetime
+from decimal import Decimal
 
+from django.conf import settings
 from django.db import models
 from django.db.models import Sum
 
@@ -76,10 +78,24 @@ class Payment(TimeStampedModel):
         """Bank money recorded but not yet approved - shown separately, not counted in the accounts."""
         return self.transactions.pending().aggregate(total=Sum("amount"))["total"] or 0
 
+    def _bad_debt_total(self, status):
+        # Reads .all() (not an aggregate) so it rides a `bad_debts` prefetch where one exists.
+        return sum((b.amount for b in self.bad_debts.all() if b.status == status), Decimal("0"))
+
+    @property
+    def written_off_amount(self):
+        """Amount written off as APPROVED bad debt - settles the invoice, but is NOT income."""
+        return self._bad_debt_total(BadDebt.Status.APPROVED)
+
+    @property
+    def pending_bad_debt_amount(self):
+        """Bad debt recorded but awaiting admin approval - the invoice is still outstanding."""
+        return self._bad_debt_total(BadDebt.Status.PENDING)
+
     @property
     def approved_balance(self):
         """Amount still outstanding in the ACCOUNTS: pending bank payments do not reduce it yet."""
-        return round_money(self.amount - self.approved_collected_amount)
+        return round_money(self.amount - self.approved_collected_amount - self.written_off_amount)
 
     @property
     def balance(self):
@@ -87,17 +103,61 @@ class Payment(TimeStampedModel):
         Remaining amount as a whole number (see common.money.round_money):
         a leftover of 0.33 is not a debt, so it can't leave an invoice
         "unpaid" or block check-out - matches what the UI displays.
+        Approved bad debt settles part of the invoice too; pending bad debt
+        does not (it only counts once an admin approves it).
         """
-        return round_money(self.amount - self.collected_amount)
+        return round_money(self.amount - self.collected_amount - self.written_off_amount)
 
     @property
     def computed_status(self):
         collected = self.collected_amount
-        if round_money(self.amount - collected) <= 0:
+        written_off = self.written_off_amount
+        if round_money(self.amount - collected - written_off) <= 0:
             return "paid"
-        if collected > 0:
+        if collected > 0 or written_off > 0:
             return "partial"
         return "overdue" if self.due_date < datetime.date.today() else "pending"
+
+
+class BadDebt(TimeStampedModel):
+    """
+    Part (or all) of a rent/advance invoice the tenant will not pay, recorded
+    from the Receivables "Record Payment" modals with the method "Bad Debt".
+
+    It is NOT a PaymentTransaction on purpose: no money was received, so it
+    must never feed income, reports or the dashboard's collected figures.
+    It starts PENDING; only once a super admin APPROVES it (Bad Debt page) is
+    the amount written off the invoice's balance (Payment.written_off_amount).
+    A REJECTED entry has no effect on the invoice and is kept for the record.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="bad_debts")
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    date = models.DateField(help_text="The date entered when recording the bad debt.")
+    note = models.CharField(max_length=255, blank=True, help_text="Reason / remarks (optional).")
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING, db_index=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.CharField(max_length=255, blank=True, help_text="Reason given when rejecting.")
+
+    class Meta:
+        db_table = "receivables_bad_debt"
+        ordering = ["-created_at"]
+        verbose_name = "Bad Debt"
+        verbose_name_plural = "Bad Debt"
+
+    def __str__(self):
+        return f"{self.payment} - bad debt {self.amount} ({self.get_status_display()})"
 
 
 class PaymentTransaction(ApprovalMixin, TimeStampedModel):

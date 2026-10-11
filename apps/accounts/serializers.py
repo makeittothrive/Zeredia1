@@ -31,6 +31,7 @@ class ZerediaTokenObtainPairSerializer(TokenObtainPairSerializer):
 class UserSerializer(serializers.ModelSerializer):
     property = PropertyLiteSerializer(read_only=True)
     full_name = serializers.SerializerMethodField()
+    permissions = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -42,6 +43,7 @@ class UserSerializer(serializers.ModelSerializer):
             "phone",
             "role",
             "property",
+            "permissions",
             "is_active",
             "date_joined",
             "last_login",
@@ -50,6 +52,13 @@ class UserSerializer(serializers.ModelSerializer):
 
     def get_full_name(self, obj):
         return obj.get_full_name() or obj.username
+
+    def get_permissions(self, obj):
+        # Designation-based permission codes (super_admin gets all of them).
+        from apps.common.rbac import ALL_CODES, user_codes
+
+        granted = user_codes(obj)
+        return [c for c in ALL_CODES if c in granted]
 
 
 class UserWriteSerializer(serializers.ModelSerializer):

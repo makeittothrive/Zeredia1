@@ -1,3 +1,4 @@
+from django.db import transaction
 from rest_framework import generics, status, viewsets
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -6,9 +7,10 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
+from apps.common import rbac
 from apps.common.permissions import IsSuperAdmin
 
-from .models import User
+from .models import RolePermission, User
 from .serializers import UserSerializer, UserWriteSerializer, ZerediaTokenObtainPairSerializer
 
 
@@ -62,3 +64,53 @@ class UserViewSet(viewsets.ModelViewSet):
         if self.action in ("list", "retrieve"):
             return UserSerializer
         return UserWriteSerializer
+
+
+class RolePermissionsView(APIView):
+    """
+    Super-admin-only. Permissions are per designation (role), not per user.
+
+    GET  -> {"catalog": [...pages and actions...], "roles": {"staff": [codes]}}
+    PUT  -> body {"role": "staff", "permissions": [codes]} replaces that
+            designation's permission set. Super admin cannot be edited.
+    """
+
+    permission_classes = [IsAuthenticated, IsSuperAdmin]
+
+    def _payload(self):
+        return {
+            "catalog": [
+                {
+                    "id": page["id"],
+                    "label": page["label"],
+                    "actions": [{"code": code, "label": label} for code, label in page["actions"]],
+                }
+                for page in rbac.CATALOG
+            ],
+            "roles": {
+                User.Roles.STAFF: [c for c in rbac.ALL_CODES if c in rbac.role_codes(User.Roles.STAFF)],
+            },
+        }
+
+    def get(self, request):
+        return Response(self._payload())
+
+    def put(self, request):
+        role = request.data.get("role", User.Roles.STAFF)
+        if role != User.Roles.STAFF:
+            return Response(
+                {"detail": "Only the Staff designation can be edited. Super admin always has full access."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        codes = request.data.get("permissions")
+        if not isinstance(codes, list):
+            return Response({"permissions": "A list of permission codes is required."}, status=status.HTTP_400_BAD_REQUEST)
+        unknown = sorted({c for c in codes if c not in rbac.ALL_CODES})
+        if unknown:
+            return Response({"permissions": f"Unknown permission codes: {', '.join(map(str, unknown))}"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        final = rbac.normalize(codes)
+        with transaction.atomic():
+            RolePermission.objects.filter(role=role).delete()
+            RolePermission.objects.bulk_create([RolePermission(role=role, code=c) for c in final])
+        return Response(self._payload())
