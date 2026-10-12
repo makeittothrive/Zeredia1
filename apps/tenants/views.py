@@ -310,7 +310,10 @@ class TenantViewSet(viewsets.ModelViewSet):
             tenant.save(update_fields=["status", "updated_at"])
 
             advance = round_money(tenant.advance_amount or 0)
-            if advance > 0:
+            # Idempotent: a tenancy has at most one Advance invoice, so a
+            # repeated/overlapping approve (double click, retry, slow
+            # network) can never bill the advance twice.
+            if advance > 0 and not tenant.payments.filter(type=Payment.Type.ADVANCE).exists():
                 Payment.objects.create(
                     tenant=tenant,
                     type=Payment.Type.ADVANCE,

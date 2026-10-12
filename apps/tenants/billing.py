@@ -485,6 +485,28 @@ def rent_in_effect(tenant, on_date):
 
 def sync_rent_schedule(tenant, today=None):
     """
+    Public entry point. Runs the real sync inside a transaction while holding
+    a row lock on the tenant, so two syncs for the SAME tenant (two overlapping
+    receivables list reads, a list read during an edit/approve, two browser
+    tabs...) run one after the other instead of both seeing "period missing"
+    and both creating the same invoice. The second caller waits, then sees the
+    first one's committed rows and creates nothing. (Row locks are a no-op on
+    SQLite - use Postgres in production; the duplicate cleanup command
+    `dedupe_payments` repairs anything created before this guard.)
+
+    See _sync_rent_schedule_locked for what the sync itself does.
+    """
+    from django.db import transaction
+
+    from apps.tenants.models import Tenant
+
+    with transaction.atomic():
+        Tenant.objects.select_for_update().filter(pk=tenant.pk).first()
+        return _sync_rent_schedule_locked(tenant, today=today)
+
+
+def _sync_rent_schedule_locked(tenant, today=None):
+    """
     Creates/rebuilds the rent-invoice schedule (Payment rows of
     type=RENT) for `tenant` based on its *current* check_in, check_out,
     agreed_rent, discount_periods, and its room's rent_term (daily /
