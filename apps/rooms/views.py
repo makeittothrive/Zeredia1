@@ -39,7 +39,7 @@ class RoomViewSet(viewsets.ModelViewSet):
     ordering_fields = ["rent", "floor", "number", "created_at"]
 
     def get_queryset(self):
-        from apps.tenants.models import Tenant
+        from apps.tenants.models import Tenant, TenantRoomShift
         from apps.tenants.shifts import apply_due_shifts
 
         if self.action in ("list", "retrieve"):
@@ -54,6 +54,13 @@ class RoomViewSet(viewsets.ModelViewSet):
                 "tenants",
                 queryset=Tenant.objects.filter(status=Tenant.Status.ACTIVE),
                 to_attr="active_tenants_prefetched",
+            ),
+            Prefetch(
+                "shifts_in",
+                queryset=TenantRoomShift.objects.filter(
+                    status=TenantRoomShift.Status.SCHEDULED
+                ).select_related("tenant", "from_room"),
+                to_attr="scheduled_shifts_in_prefetched",
             ),
         )
         user = self.request.user

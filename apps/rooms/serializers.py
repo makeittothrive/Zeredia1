@@ -61,6 +61,7 @@ class RoomSerializer(serializers.ModelSerializer):
     current_active_discount = serializers.SerializerMethodField()
     effective_status = serializers.SerializerMethodField()
     active_tenants = serializers.SerializerMethodField()
+    incoming_shift = serializers.SerializerMethodField()
 
     class Meta:
         model = Room
@@ -77,6 +78,7 @@ class RoomSerializer(serializers.ModelSerializer):
             "status",
             "effective_status",
             "active_tenants",
+            "incoming_shift",
             "assets",
             "discount_periods",
             "current_active_discount",
@@ -100,6 +102,35 @@ class RoomSerializer(serializers.ModelSerializer):
         if tenants is None:
             tenants = obj.tenants.filter(status=Tenant.Status.ACTIVE)
         return [{"id": t.id, "name": t.full_name} for t in tenants]
+
+    def get_incoming_shift(self, obj):
+        """
+        A scheduled room shift that will move a tenant INTO this room. Such a
+        room is not really vacant (it is spoken for from the shifting date), so
+        the frontend must not offer it for a new booking. Returns None when
+        there is none; otherwise the shift that blocks the room the longest
+        (a tenant with no check-out date blocks it indefinitely).
+        """
+        shifts = getattr(obj, "scheduled_shifts_in_prefetched", None)
+        if shifts is None:
+            from apps.tenants.models import TenantRoomShift
+
+            shifts = obj.shifts_in.filter(status=TenantRoomShift.Status.SCHEDULED).select_related(
+                "tenant", "from_room"
+            )
+        shifts = list(shifts)
+        if not shifts:
+            return None
+        shift = max(
+            shifts,
+            key=lambda sh: (sh.tenant.check_out is None, sh.tenant.check_out or datetime.date.min),
+        )
+        return {
+            "tenant": shift.tenant.full_name,
+            "from_room": shift.from_room.number,
+            "date": shift.shift_date.isoformat(),
+            "tenant_check_out": shift.tenant.check_out.isoformat() if shift.tenant.check_out else None,
+        }
 
     def get_current_active_discount(self, obj):
         today = datetime.date.today().replace(day=1)
