@@ -556,6 +556,24 @@ def _sync_rent_schedule_locked(tenant, today=None):
         else:
             unpaid_payments.append(payment)
 
+    # Open-ended tenancy: never let a sync with a SHORT horizon (a plain edit, the
+    # dashboard, a receivables read without a date filter - all use today) delete
+    # the unpaid invoices a sync with a LONGER horizon already created for later
+    # months. Otherwise they are deleted and re-created (new ids) by whichever
+    # sync runs next, and a paginated receivables read that straddles two syncs
+    # sees the same month twice. So the horizon is at least the last invoice that
+    # exists; those invoices are re-priced in place, keeping their ids.
+    bill_through = None
+    if tenant.check_out is None:
+        bill_through = today or datetime.date.today()
+        for payment in existing_rent_payments:
+            start = payment.period_start
+            if start is None:
+                month = _payment_month(payment)
+                start = datetime.date(month[0], month[1], 1) if month else None
+            if start is not None and start + datetime.timedelta(days=1) > bill_through:
+                bill_through = start + datetime.timedelta(days=1)
+
     periods = apply_first_month_override(
         generate_rent_periods(
             tenant.check_in,
@@ -565,7 +583,7 @@ def _sync_rent_schedule_locked(tenant, today=None):
             # stale prefetched copy (the tenant viewset prefetches it) right after an edit.
             TenantDiscountPeriod.objects.filter(tenant_id=tenant.pk),
             rent_term=tenant.room.rent_term,
-            bill_through=(today or datetime.date.today()) if tenant.check_out is None else None,
+            bill_through=bill_through,
             rent_changes=rent_changes_for(tenant),
         ),
         tenant.first_month_rent,
@@ -625,7 +643,9 @@ def _sync_rent_schedule_locked(tenant, today=None):
     if to_update:
         Payment.objects.bulk_update(to_update, ["amount", "period_label", "period_start"])
     if to_create:
-        Payment.objects.bulk_create(to_create)
+        # ignore_conflicts: if a parallel sync already created the same period,
+        # the unique constraint skips ours instead of making a duplicate invoice.
+        Payment.objects.bulk_create(to_create, ignore_conflicts=True)
 
 
 # =============================================================================
