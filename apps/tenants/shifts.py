@@ -43,15 +43,28 @@ from .billing import (
 from .serializers import ROOM_OCCUPIED_MESSAGE, room_is_occupied_for
 
 
-def room_free_for_shift(room, tenant, shift_date):
-    """True when `room` can take `tenant` from `shift_date` onwards."""
+def room_free_for_shift(room, tenant, shift_date, strict=False):
+    """
+    True when `room` can take `tenant` from `shift_date` onwards.
+
+    strict=False (choosing / scheduling a shift): a tenant who is themselves
+    scheduled to shift OUT of the room on or before `shift_date` no longer counts
+    as living there, so a room that is about to be vacated can be chosen for a
+    later date.
+    strict=True (actually applying a due shift): only who is really in the room
+    right now counts - the tenant moving out has to have been moved first.
+    """
     if room.status == Room.Status.MAINTENANCE:
         return False
 
     # Same date-aware rule bookings use: every active tenant in the room
-    # must have a check-out date strictly before the shifting date.
+    # must have a check-out date (or outgoing shift) strictly before the shifting date.
     if room_is_occupied_for(
-        room, shift_date, exclude_pk=tenant.pk, include_incoming_shifts=False, consider_outgoing_shifts=False
+        room,
+        shift_date,
+        exclude_pk=tenant.pk,
+        include_incoming_shifts=False,
+        consider_outgoing_shifts=not strict,
     ):
         return False
 
@@ -294,12 +307,23 @@ def apply_due_shifts(today=None):
     than forced through. Returns the number of shifts applied.
     """
     today = today or datetime.date.today()
+    applied = 0
+    # Several passes: when tenant A moves into the room tenant B is leaving (both
+    # due), A can only go once B has moved, so keep going until a pass applies nothing.
+    while True:
+        done = _apply_due_shifts_pass(today)
+        applied += done
+        if done == 0:
+            return applied
+
+
+def _apply_due_shifts_pass(today):
+    applied = 0
     due_ids = list(
         TenantRoomShift.objects.filter(status=TenantRoomShift.Status.SCHEDULED, shift_date__lte=today)
-        .order_by("shift_date")
+        .order_by("shift_date", "created_at")
         .values_list("pk", flat=True)
     )
-    applied = 0
     for pk in due_ids:
         with transaction.atomic():
             shift = (
@@ -320,8 +344,8 @@ def apply_due_shifts(today=None):
                 continue
             if tenant.room_id == shift.to_room_id:
                 continue
-            if not room_free_for_shift(shift.to_room, tenant, shift.shift_date):
-                continue  # still blocked; retried on the next read
+            if not room_free_for_shift(shift.to_room, tenant, shift.shift_date, strict=True):
+                continue  # still blocked (e.g. its occupant hasn't moved yet); retried
             _apply(shift)
             applied += 1
     return applied
