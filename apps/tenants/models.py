@@ -260,6 +260,33 @@ class TenantDiscountPeriod(TimeStampedModel):
         return f"{self.tenant} discount {self.from_month:%b %Y}-{self.to_month:%b %Y}"
 
 
+class TenantDiscountPeriodHistory(TimeStampedModel):
+    """
+    Audit trail only - never shown in the app. Whenever a tenant's discount
+    schedule is edited, every row that gets replaced or removed is copied
+    here first, so the old rates/periods can still be looked up later
+    (Django admin or SQL). Nothing in billing reads this table.
+    """
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="discount_history")
+    from_month = models.DateField()
+    to_month = models.DateField()
+    discounted_rent = models.DecimalField(max_digits=10, decimal_places=2)
+    note = models.CharField(max_length=255, blank=True)
+    original_created_at = models.DateTimeField(null=True, blank=True, help_text="When this discount row was first saved.")
+    replaced_at = models.DateTimeField(auto_now_add=True)
+    replaced_by = models.ForeignKey(
+        "accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+
+    class Meta:
+        db_table = "tenants_discount_period_history"
+        ordering = ["-replaced_at", "from_month"]
+
+    def __str__(self):
+        return f"{self.tenant} old discount {self.from_month:%b %Y}-{self.to_month:%b %Y} @ {self.discounted_rent}"
+
+
 class TenantRoomShift(TimeStampedModel):
     """
     One room-to-room move of an active tenancy, inside the same property.

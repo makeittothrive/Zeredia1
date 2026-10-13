@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile
+from .models import Tenant, TenantDiscountPeriod, TenantDiscountPeriodHistory, TenantDocument, TenantProfile
 
 
 @admin.register(TenantProfile)
@@ -29,3 +29,13 @@ class TenantAdmin(admin.ModelAdmin):
     list_filter = ("status", "id_type", "room__property")
     search_fields = ("full_name", "phone", "email", "id_number")
     inlines = [TenantDocumentInline, TenantDiscountPeriodInline]
+
+
+@admin.register(TenantDiscountPeriodHistory)
+class TenantDiscountPeriodHistoryAdmin(admin.ModelAdmin):
+    list_display = ("tenant", "from_month", "to_month", "discounted_rent", "replaced_at", "replaced_by")
+    search_fields = ("tenant__full_name",)
+    readonly_fields = [f.name for f in TenantDiscountPeriodHistory._meta.fields]
+
+    def has_add_permission(self, request):
+        return False

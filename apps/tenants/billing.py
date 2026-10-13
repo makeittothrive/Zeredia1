@@ -537,6 +537,7 @@ def _sync_rent_schedule_locked(tenant, today=None):
     that date instead, exactly as before.
     """
     from apps.receivables.models import Payment
+    from apps.tenants.models import TenantDiscountPeriod
 
     existing_rent_payments = list(tenant.payments.filter(type=Payment.Type.RENT))
 
@@ -560,7 +561,9 @@ def _sync_rent_schedule_locked(tenant, today=None):
             tenant.check_in,
             tenant.check_out,
             tenant.agreed_rent,
-            tenant.discount_periods.all(),
+            # Fresh query on purpose: `tenant.discount_periods.all()` can return a
+            # stale prefetched copy (the tenant viewset prefetches it) right after an edit.
+            TenantDiscountPeriod.objects.filter(tenant_id=tenant.pk),
             rent_term=tenant.room.rent_term,
             bill_through=(today or datetime.date.today()) if tenant.check_out is None else None,
             rent_changes=rent_changes_for(tenant),

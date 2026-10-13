@@ -10,7 +10,7 @@ from apps.rooms.models import Room
 from apps.rooms.serializers import RoomTypeSerializer, YearMonthField
 
 from apps.common.rbac import can_see_tenant_financials
-from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile, TenantRoomShift, normalize_phone
+from .models import Tenant, TenantDiscountPeriod, TenantDiscountPeriodHistory, TenantDocument, TenantProfile, TenantRoomShift, normalize_phone
 
 
 ROOM_OCCUPIED_MESSAGE = "The room is occupied by another tenant."
@@ -626,9 +626,39 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         unique_names = list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
         TenantDocument.objects.bulk_create([TenantDocument(tenant=tenant, name=n) for n in unique_names])
 
-    @staticmethod
-    def _sync_discount_periods(tenant, periods):
-        tenant.discount_periods.all().delete()
+    def _sync_discount_periods(self, tenant, periods):
+        def key(from_month, to_month, rent, note):
+            return (from_month, to_month, Decimal(str(rent)), note or "")
+
+        old_rows = list(TenantDiscountPeriod.objects.filter(tenant=tenant))
+        old_keys = sorted(key(r.from_month, r.to_month, r.discounted_rent, r.note) for r in old_rows)
+        new_keys = sorted(
+            key(p["from_month"], p["to_month"], p["discounted_rent"], p.get("note", "")) for p in periods
+        )
+        if old_keys == new_keys:
+            return  # nothing changed - keep rows (and history) as they are
+
+        # Keep the old schedule for the record before it is replaced.
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        TenantDiscountPeriodHistory.objects.bulk_create(
+            [
+                TenantDiscountPeriodHistory(
+                    tenant=tenant,
+                    from_month=r.from_month,
+                    to_month=r.to_month,
+                    discounted_rent=r.discounted_rent,
+                    note=r.note,
+                    original_created_at=r.created_at,
+                    replaced_by=user if getattr(user, "is_authenticated", False) else None,
+                )
+                for r in old_rows
+            ]
+        )
+        TenantDiscountPeriod.objects.filter(tenant=tenant).delete()
+        # Drop the prefetched copy so anything reading tenant.discount_periods
+        # afterwards (billing sync, the response) sees the new rows.
+        getattr(tenant, "_prefetched_objects_cache", {}).pop("discount_periods", None)
         TenantDiscountPeriod.objects.bulk_create(
             [
                 TenantDiscountPeriod(
