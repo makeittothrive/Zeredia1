@@ -16,7 +16,9 @@ from .models import Tenant, TenantDiscountPeriod, TenantDocument, TenantProfile,
 ROOM_OCCUPIED_MESSAGE = "The room is occupied by another tenant."
 
 
-def room_is_occupied_for(room, check_in, exclude_pk=None, include_incoming_shifts=True):
+def room_is_occupied_for(
+    room, check_in, exclude_pk=None, include_incoming_shifts=True, consider_outgoing_shifts=True
+):
     """
     True when `room` cannot take a booking starting on `check_in`.
 
@@ -25,14 +27,28 @@ def room_is_occupied_for(room, check_in, exclude_pk=None, include_incoming_shift
     - check_in on or before their check-out date -> still occupied.
     A booking is only allowed when check_in is strictly after the check-out
     date of every active tenant in the room.
+
+    A tenant with a SCHEDULED room shift out of this room stops living here on
+    the shifting date, so their last day in the room is the day BEFORE it
+    (or their check-out date, if that comes first). That frees the room for
+    bookings starting on/after the shifting date even though the tenant has no
+    check-out date. (shifts.py opts out of this - see consider_outgoing_shifts.)
     """
     active = Tenant.objects.filter(room=room, status=Tenant.Status.ACTIVE)
     if exclude_pk is not None:
         active = active.exclude(pk=exclude_pk)
     for other in active:
-        if other.check_out is None:
+        last_day = other.check_out
+        if consider_outgoing_shifts:
+            outgoing = TenantRoomShift.objects.filter(
+                tenant=other, from_room=room, status=TenantRoomShift.Status.SCHEDULED
+            ).first()
+            if outgoing is not None:
+                day_before = outgoing.shift_date - datetime.timedelta(days=1)
+                last_day = day_before if last_day is None else min(last_day, day_before)
+        if last_day is None:
             return True
-        if check_in is None or check_in <= other.check_out:
+        if check_in is None or check_in <= last_day:
             return True
 
     # A tenant already scheduled to shift INTO this room has dibs on it: without

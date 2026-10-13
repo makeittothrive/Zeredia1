@@ -50,7 +50,9 @@ def room_free_for_shift(room, tenant, shift_date):
 
     # Same date-aware rule bookings use: every active tenant in the room
     # must have a check-out date strictly before the shifting date.
-    if room_is_occupied_for(room, shift_date, exclude_pk=tenant.pk, include_incoming_shifts=False):
+    if room_is_occupied_for(
+        room, shift_date, exclude_pk=tenant.pk, include_incoming_shifts=False, consider_outgoing_shifts=False
+    ):
         return False
 
     # Another tenant already scheduled to move into this room over an
@@ -90,21 +92,38 @@ def _apply(shift):
     shift.save(update_fields=["status", "completed_at", "updated_at"])
 
 
-def clean_discount_periods(raw):
+def clean_discount_periods(raw, base_rent=None):
     """
     Validates the discount schedule posted with a shift ({from_month, to_month}
-    as 'YYYY-MM', discounted_rent, note) and returns it in the JSON shape stored
-    on TenantRoomShift (months as 'YYYY-MM-01', rent as a whole-number string).
+    as 'YYYY-MM', plus EITHER `discount_amount` or `discounted_rent`, note) and
+    returns it in the JSON shape stored on TenantRoomShift (months as
+    'YYYY-MM-01', `discounted_rent` = the rent actually CHARGED for those months).
+
+    - `discount_amount` = AED taken OFF the new room's rent each month. The charged
+      rent is computed here from `base_rent` (the new room's real listed rent), so the
+      result never depends on what the browser thought the rent was.
+    - `discounted_rent` = the rent to charge, used as-is (older clients).
     """
     cleaned = []
     for item in raw or []:
         try:
             from_month = datetime.datetime.strptime(str(item["from_month"])[:7], "%Y-%m").date()
             to_month = datetime.datetime.strptime(str(item["to_month"])[:7], "%Y-%m").date()
-            rent = round_money(Decimal(str(item["discounted_rent"])))
+            amount_raw = item.get("discount_amount")
+            if amount_raw not in (None, ""):
+                if base_rent is None:
+                    raise ValueError("discount_amount needs the room's rent")
+                discount = round_money(Decimal(str(amount_raw)))
+                if discount < 0 or discount > base_rent:
+                    raise ValidationError(
+                        {"discount_periods": "A discount cannot be negative or more than the room's rent."}
+                    )
+                rent = round_money(Decimal(base_rent) - discount)
+            else:
+                rent = round_money(Decimal(str(item["discounted_rent"])))
         except (KeyError, ValueError, InvalidOperation, TypeError):
             raise ValidationError(
-                {"discount_periods": "Each discount period needs from/to months and a valid discounted rent."}
+                {"discount_periods": "Each discount period needs from/to months and a valid discount."}
             )
         if from_month > to_month:
             raise ValidationError({"discount_periods": "A discount period's end month cannot be before its start month."})
@@ -152,7 +171,7 @@ def create_shift(tenant, to_room, shift_date, user=None, discount_periods=None):
     """
     tenant = Tenant.objects.select_for_update().select_related("room", "room__property").get(pk=tenant.pk)
     today = datetime.date.today()
-    discounts = clean_discount_periods(discount_periods)
+    discounts = clean_discount_periods(discount_periods, base_rent=to_room.rent)
 
     _validate_shift(tenant, to_room, shift_date, today)
 
@@ -187,7 +206,7 @@ def preview_shift(tenant, to_room, shift_date, discount_periods=None, limit=6):
     (starting on/after the shifting date) side by side.
     """
     tenant = Tenant.objects.select_related("room", "room__property").get(pk=tenant.pk)
-    discounts = clean_discount_periods(discount_periods)
+    discounts = clean_discount_periods(discount_periods, base_rent=to_room.rent)
     _validate_shift(tenant, to_room, shift_date, datetime.date.today())
 
     term = tenant.room.rent_term
