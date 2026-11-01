@@ -1,0 +1,65 @@
+name: Deploy backend
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings.dev
+      DJANGO_SECRET_KEY: ci-only-not-a-real-secret
+      DJANGO_DEBUG: "True"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Upload code and deploy files
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key"
+          T="${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}"
+          rsync -az --delete -e "$SSH" \
+            --exclude '.git' --exclude '.github' --exclude '.env' --exclude 'deploy' \
+            ./ "$T:/srv/zeredia/backend/"
+          rsync -az -e "$SSH" deploy/docker-compose.prod.yml "$T:/srv/zeredia/docker-compose.yml"
+          rsync -az -e "$SSH" deploy/Caddyfile "$T:/srv/zeredia/Caddyfile"
+
+      - name: Build and restart containers
+        run: |
+          ssh -i ~/.ssh/deploy_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" \
+            "cd /srv/zeredia && docker compose up -d --build --remove-orphans && docker image prune -f"
+
+      - name: Health check
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS -o /dev/null "https://${{ secrets.DOMAIN }}/api/schema/"; then
+              echo "Backend is up"; exit 0
+            fi
+            echo "Waiting for backend ($i/20)..."; sleep 6
+          done
+          echo "Backend did not come up"; exit 1
