@@ -26,8 +26,8 @@ class BrokerSettings(TimeStampedModel):
     super_admin can change any of the three rates later via the admin
     site without a redeploy.
 
-    Commission is calculated once per tenancy as `agreed_rent * rate`
-    (agreed_rent being the tenant's first month rent), and becomes due
+    Commission is calculated once per tenancy as `first month rent * rate`
+    (Tenant.commission_base_rent: the discounted rent actually charged for month one), and becomes due
     on the tenant's check_in date - there is no recurring monthly
     commission.
     """

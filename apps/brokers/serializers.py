@@ -118,7 +118,7 @@ class BrokerPaymentSerializer(serializers.ModelSerializer):
 
             rate = BrokerSettings.rate_for_tenant(tenant)
             # Whole-number commission, matching what brokers_summary shows.
-            commission = round_money(tenant.agreed_rent * rate)
+            commission = round_money(tenant.commission_base_rent * rate)
             already_paid = tenant.broker_payments.exclude(pk=getattr(self.instance, "pk", None)).aggregate(
                 total=Sum("amount")
             )["total"] or 0

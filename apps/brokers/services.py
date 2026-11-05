@@ -98,9 +98,11 @@ def brokers_summary(month=None):
 
     Commission rules (confirmed with the client - see
     BrokerSettings.rate_for_tenant() for the two-condition logic):
-    - Outside brokers: 10% of the tenant's first month rent (agreed_rent).
+    - Outside brokers: 10% of the tenant's first month rent - what they are
+      actually charged for month one after discounts, prorated if they checked
+      in mid-month (Tenant.commission_base_rent), not the room's listed rent.
     - Staff brokers: 7.5% if the tenant stays 3 months or more, else 3.5%.
-    - Commission is a one-time amount per tenancy: agreed_rent * rate.
+    - Commission is a one-time amount per tenancy: first month rent * rate.
     - It becomes "due" on the tenant's check_in date (no recurring
       monthly commission) - `month` (YYYY-MM string) only controls which
       tenants are flagged as due *this* month; it never filters out rows.
@@ -114,6 +116,7 @@ def brokers_summary(month=None):
     tenants = (
         Tenant.objects.filter(broker_id__in=[b.id for b in brokers])
         .select_related("room", "room__property", "broker")
+        .prefetch_related("discount_periods", "room_shifts")  # used by commission_base_rent
         .order_by("-check_in")
     )
 
@@ -122,7 +125,7 @@ def brokers_summary(month=None):
         rate = BrokerSettings.rate_for_tenant(tenant)
         # Whole-number money (round_money), so the commission, what's paid and
         # the pending balance are always whole and agree with the payment check.
-        commission = round_money(tenant.agreed_rent * rate)
+        commission = round_money(tenant.commission_base_rent * rate)
         paid = round_money(paid_by_tenant.get(tenant.id, Decimal("0")) or Decimal("0"))
         balance = max(round_money(commission - paid), Decimal("0"))
         due_date = tenant.check_in

@@ -198,6 +198,42 @@ class Tenant(TimeStampedModel):
         return self.room.rent
 
     @property
+    def commission_base_rent(self):
+        """
+        The amount broker commission is calculated on: the tenant's FIRST month
+        rent, exactly as the first rent invoice is billed - after their discount
+        schedule and, for a mid-month check-in, prorated to the end of that month.
+        e.g. rent 1500 with a 500 discount in the first month -> 1000; the same
+        tenant checking in on the 16th of a 30-day month -> 500.
+
+        - The First Month Rent override field is deliberately NOT used (it can
+          hold a partial amount), and neither is what has been paid so far: only
+          the billed first-month amount counts, so partial payments never change
+          the commission.
+        - Non-monthly rooms (daily/weekly) keep using the agreed rent.
+
+        Used by brokers_summary, the commission payment check and the tenant
+        history modal so all three always agree.
+        """
+        # Local import: billing is a pure module that other tenant code imports.
+        from .billing import MONTHLY, generate_rent_periods, rent_changes_for
+
+        if not self.room_id or self.room.rent_term != MONTHLY:
+            return self.agreed_rent
+        periods = generate_rent_periods(
+            self.check_in,
+            self.check_out,
+            self.agreed_rent,
+            list(self.discount_periods.all()),
+            rent_term=MONTHLY,
+            # An open-ended tenancy only bills up to this date: check-in itself
+            # is enough to produce the first month and nothing more.
+            bill_through=self.check_in if self.check_out is None else None,
+            rent_changes=rent_changes_for(self),
+        )
+        return periods[0].amount if periods else self.agreed_rent
+
+    @property
     def rent_discount(self):
         return self.room.rent - self.agreed_rent
 

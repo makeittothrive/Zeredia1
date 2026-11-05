@@ -185,13 +185,13 @@ class HistoryPaymentSerializer(serializers.ModelSerializer):
 
 
 def _broker_block(tenant):
-    """Same formula as brokers.services.brokers_summary: one-off agreed_rent * rate,
+    """Same formula as brokers.services.brokers_summary: one-off first month rent * rate,
     with the rate resolved per BrokerSettings.rate_for_tenant() (outside vs staff
     broker, and stay length for staff brokers)."""
     if not tenant.broker_name:
         return None
     rate = BrokerSettings.rate_for_tenant(tenant)
-    commission = (tenant.agreed_rent * rate).quantize(Decimal("0.01"))
+    commission = (tenant.commission_base_rent * rate).quantize(Decimal("0.01"))
     payouts = list(tenant.broker_payments.all())
     paid = sum((bp.amount for bp in payouts), Decimal("0"))
     return {
