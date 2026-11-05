@@ -130,3 +130,25 @@ class RentChangeAfterShiftTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProfileMatchKeyTests(unittest.TestCase):
+    """A customer is identified by phone + ID number, never phone alone."""
+
+    def test_phone_formatting_collapses(self):
+        from apps.tenants.models import normalize_phone
+
+        self.assertEqual(normalize_phone("050 123 4567"), normalize_phone("050-123-4567"))
+
+    def test_emirates_id_formatting_collapses(self):
+        from apps.tenants.models import normalize_id_number
+
+        self.assertEqual(normalize_id_number("784-1990-1234567-1"), normalize_id_number("784199012345671"))
+
+    def test_same_phone_different_id_gives_different_keys(self):
+        from apps.tenants.models import normalize_id_number, normalize_phone
+
+        a = (normalize_phone("0501234567"), normalize_id_number("784-1990-1111111-1"))
+        b = (normalize_phone("050 123 4567"), normalize_id_number("784-1985-2222222-2"))
+        self.assertEqual(a[0], b[0])
+        self.assertNotEqual(a, b)

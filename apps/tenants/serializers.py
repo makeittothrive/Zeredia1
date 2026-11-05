@@ -10,7 +10,7 @@ from apps.rooms.models import Room
 from apps.rooms.serializers import RoomTypeSerializer, YearMonthField
 
 from apps.common.rbac import can_see_tenant_financials
-from .models import Tenant, TenantDiscountPeriod, TenantDiscountPeriodHistory, TenantDocument, TenantProfile, TenantRoomShift, normalize_phone
+from .models import Tenant, TenantDiscountPeriod, TenantDiscountPeriodHistory, TenantDocument, TenantProfile, TenantRoomShift, normalize_id_number, normalize_phone
 
 
 ROOM_OCCUPIED_MESSAGE = "The room is occupied by another tenant."
@@ -501,7 +501,9 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         phone = attrs.get("phone")
         if self.instance is None and phone:
             blacklisted = TenantProfile.objects.filter(
-                phone_key=normalize_phone(phone), is_blacklisted=True
+                phone_key=normalize_phone(phone),
+                id_key=normalize_id_number(attrs.get("id_number", "")),
+                is_blacklisted=True,
             ).first()
             if blacklisted:
                 reason = f" ({blacklisted.blacklisted_reason})" if blacklisted.blacklisted_reason else ""
@@ -579,10 +581,14 @@ class TenantWriteSerializer(serializers.ModelSerializer):
                     {"first_month_rent": "First month rent can't be changed after a payment has been recorded against it."}
                 )
 
-        # If the phone number changed, re-resolve which person this
-        # tenancy belongs to (same rule as create()).
-        new_phone = validated_data.get("phone")
-        if new_phone is not None and new_phone != instance.phone:
+        # If the phone number or ID number changed, re-resolve which person
+        # this tenancy belongs to (same phone + ID rule as create()).
+        new_phone = validated_data.get("phone", instance.phone)
+        new_id_number = validated_data.get("id_number", instance.id_number)
+        if (
+            normalize_phone(new_phone) != normalize_phone(instance.phone)
+            or normalize_id_number(new_id_number) != normalize_id_number(instance.id_number)
+        ):
             validated_data["profile"] = TenantProfile.get_or_create_for_phone(
                 phone=new_phone,
                 full_name=validated_data.get("full_name", instance.full_name),

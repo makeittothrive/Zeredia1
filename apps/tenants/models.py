@@ -22,6 +22,17 @@ def normalize_phone(raw):
     return plus + re.sub(r"\D", "", raw)
 
 
+def normalize_id_number(raw):
+    """
+    Match key for an ID document number (Emirates ID etc.): everything but
+    letters and digits is dropped and letters are upper-cased, so
+    "784-1990-1234567-1" and "784199012345671" are the same ID.
+    """
+    if not raw:
+        return ""
+    return re.sub(r"[^0-9A-Za-z]", "", raw).upper()
+
+
 class TenantProfile(TimeStampedModel):
     """
     The real-world person, independent of any one stay. A Tenant (tenancy/
@@ -31,14 +42,18 @@ class TenantProfile(TimeStampedModel):
     is the row to query for cross-stay reporting (lifetime value, repeat-
     tenant counts, etc.) via `profile.tenancies.all()`.
 
-    `phone_key` is the normalized (normalize_phone) match key; `phone` is
-    kept as the latest human-entered display value, refreshed whenever a
-    new booking for this person supplies one.
+    A person is identified by phone number PLUS ID number (Emirates ID):
+    `phone_key` (normalize_phone) and `id_key` (normalize_id_number) together
+    are the match key, so different people who share one phone number get
+    separate profiles. `phone` / `id_number` are kept as the latest
+    human-entered display values, refreshed whenever a new booking for this
+    person supplies them.
     """
 
     full_name = models.CharField(max_length=200)
     phone = models.CharField(max_length=32)
-    phone_key = models.CharField(max_length=32, unique=True, editable=False)
+    phone_key = models.CharField(max_length=40, editable=False, db_index=True)
+    id_key = models.CharField(max_length=64, editable=False, blank=True, default="")
     email = models.EmailField(blank=True)
     id_type = models.CharField(max_length=20, blank=True)
     id_number = models.CharField(max_length=64, blank=True)
@@ -52,9 +67,15 @@ class TenantProfile(TimeStampedModel):
     class Meta:
         db_table = "tenants_profile"
         ordering = ["full_name"]
+        constraints = [
+            models.UniqueConstraint(fields=["phone_key", "id_key"], name="uniq_profile_phone_id"),
+        ]
 
     def save(self, *args, **kwargs):
         self.phone_key = normalize_phone(self.phone)
+        self.id_key = normalize_id_number(self.id_number)
+        if kwargs.get("update_fields") is not None:
+            kwargs["update_fields"] = list(set(kwargs["update_fields"]) | {"phone_key", "id_key"})
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -63,13 +84,15 @@ class TenantProfile(TimeStampedModel):
     @classmethod
     def get_or_create_for_phone(cls, *, phone, full_name="", email="", id_type="", id_number=""):
         """
-        Looks up the profile for `phone` (by its normalized key) and, if
-        found, refreshes its display fields with any newly-supplied
-        non-blank values (a later booking's info is assumed to be the
-        freshest). Creates a new profile only when no match exists.
+        Looks up the profile for this phone number AND ID number (both by
+        their normalized keys) and, if found, refreshes its display fields
+        with any newly-supplied non-blank values. Creates a new profile when
+        no match exists - so two different people sharing a phone number
+        (different Emirates IDs) never end up on the same profile.
         """
-        key = normalize_phone(phone)
-        profile = cls.objects.filter(phone_key=key).first() if key else None
+        phone_key = normalize_phone(phone)
+        id_key = normalize_id_number(id_number)
+        profile = cls.objects.filter(phone_key=phone_key, id_key=id_key).first() if phone_key else None
         if profile is None:
             return cls.objects.create(
                 full_name=full_name, phone=phone, email=email, id_type=id_type, id_number=id_number
@@ -87,7 +110,7 @@ class TenantProfile(TimeStampedModel):
                 setattr(profile, field, value)
                 changed.append(field)
         if changed:
-            profile.save(update_fields=changed + ["updated_at", "phone_key"])
+            profile.save(update_fields=changed + ["updated_at"])
         return profile
 
 
