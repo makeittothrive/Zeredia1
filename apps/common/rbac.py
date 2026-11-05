@@ -77,7 +77,11 @@ CATALOG = [
             ("receivables.delete", "Delete entries"),
         ],
     },
-    {"id": "payment_history", "label": "Payment History", "actions": [("payment_history.view", "View")]},
+    {
+        "id": "payment_history",
+        "label": "Payment History",
+        "actions": [("payment_history.view", "View"), ("payment_history.edit", "Edit paid records")],
+    },
     {
         "id": "bad_debt",
         "label": "Bad Debt",
@@ -206,7 +210,7 @@ ENDPOINT_RULES = {
         "destroy": "receivables.delete",
     },
     "ReceivablesSummaryView": {"GET": "receivables.view"},
-    "PaymentHistoryViewSet": {"*": "payment_history.view"},
+    "PaymentHistoryViewSet": {"*": "payment_history.view", "edit_payment": "payment_history.edit"},
     "BadDebtListView": {"GET": "bad_debt.view"},
     "BadDebtApproveView": {"POST": "bad_debt.decide"},
     "BadDebtRejectView": {"POST": "bad_debt.decide"},

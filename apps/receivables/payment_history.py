@@ -21,20 +21,23 @@ back to grouping by the single Tenant row when profile_id is None.
 import datetime
 from decimal import Decimal
 
+from django.db import transaction as db_transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import serializers, viewsets
-from rest_framework.exceptions import NotFound
+from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from apps.common.approval import ApprovalStatus
+from apps.common.approval import ApprovalStatus, apply_approval_on_update
 from apps.common.money import round_money
 from apps.expenses.models import Expense
 from apps.tenants.models import Tenant, TenantProfile
 
-from .models import Payment, PaymentTransaction
+from .models import Payment, PaymentMethod, PaymentRecordEdit, PaymentTransaction
 
 TENANT_KEY_PREFIX = "tenant-"
 
@@ -199,6 +202,37 @@ class CustomerRowSerializer(serializers.Serializer):
 # ------------------------------------------------------------ detail ledger
 
 
+# ---- manual edits (written to the real rows + kept as an audit trail) ----
+
+
+def _money_str(value):
+    return f"{Decimal(value):.2f}"
+
+
+def _snapshot(payment):
+    """The invoice + its approved collections as currently stored. Used for the
+    before / after values saved on every PaymentRecordEdit."""
+    return {
+        "period_label": payment.period_label,
+        "amount": _money_str(payment.amount),
+        "due_date": payment.due_date.isoformat(),
+        "transactions": [
+            {
+                "id": str(t.id),
+                "amount": _money_str(t.amount),
+                "method": t.method,
+                "date": t.date.isoformat(),
+            }
+            for t in _approved_txs(payment)
+        ],
+    }
+
+
+def _edits_newest_first(payment):
+    # Sorted in Python so it rides the prefetched `record_edits`.
+    return sorted(payment.record_edits.all(), key=lambda e: e.created_at, reverse=True)
+
+
 class PaymentHistoryTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentTransaction
@@ -208,7 +242,9 @@ class PaymentHistoryTransactionSerializer(serializers.ModelSerializer):
 
 class PaymentHistoryPaymentSerializer(serializers.ModelSerializer):
     """One invoice line (rent or advance) in the customer's ledger - paid
-    or not, so the modal shows the full picture, not just settled ones."""
+    or not, so the modal shows the full picture, not just settled ones.
+    Manual edits are written to the real rows, so these are the live values;
+    `edits` carries the before/after trail."""
 
     transactions = PaymentHistoryTransactionSerializer(many=True, read_only=True)
     collected_amount = serializers.SerializerMethodField()
@@ -216,6 +252,8 @@ class PaymentHistoryPaymentSerializer(serializers.ModelSerializer):
     status = serializers.SerializerMethodField()
     property_name = serializers.CharField(source="tenant.room.property.name", read_only=True)
     room_number = serializers.CharField(source="tenant.room.number", read_only=True)
+    is_edited = serializers.SerializerMethodField()
+    edits = serializers.SerializerMethodField()
 
     class Meta:
         model = Payment
@@ -231,6 +269,8 @@ class PaymentHistoryPaymentSerializer(serializers.ModelSerializer):
             "transactions",
             "property_name",
             "room_number",
+            "is_edited",
+            "edits",
         ]
         read_only_fields = fields
 
@@ -242,6 +282,22 @@ class PaymentHistoryPaymentSerializer(serializers.ModelSerializer):
 
     def get_status(self, obj):
         return _payment_status(obj)
+
+    def get_is_edited(self, obj):
+        return bool(obj.record_edits.all())
+
+    def get_edits(self, obj):
+        return [
+            {
+                "id": str(e.id),
+                "created_at": e.created_at,
+                "edited_by": (e.edited_by.get_full_name() or e.edited_by.username) if e.edited_by_id else None,
+                "reason": e.reason,
+                "before": e.before,
+                "after": e.after,
+            }
+            for e in _edits_newest_first(obj)
+        ]
 
 
 class AdvanceReturnSerializer(serializers.ModelSerializer):
@@ -290,7 +346,7 @@ def build_customer_detail(request, key):
     payments = (
         Payment.objects.filter(tenant_id__in=tenant_ids)
         .select_related("tenant", "tenant__room", "tenant__room__property")
-        .prefetch_related("transactions", "bad_debts")
+        .prefetch_related("transactions", "bad_debts", "record_edits__edited_by")
         .order_by("-due_date", "-created_at")
     )
     advance_returns = (
@@ -299,8 +355,10 @@ def build_customer_detail(request, key):
         .order_by("-date")
     )
 
-    total_billed = sum((p.amount for p in payments), Decimal("0"))
-    total_collected = sum((_collected(p) for p in payments), Decimal("0"))
+    # Totals are computed from the live rows (manual edits are already applied to them).
+    payment_lines = PaymentHistoryPaymentSerializer(payments, many=True).data
+    total_billed = sum((Decimal(str(line["amount"])) for line in payment_lines), Decimal("0"))
+    total_collected = sum((Decimal(str(line["collected_amount"])) for line in payment_lines), Decimal("0"))
     total_advance_returned = sum((e.amount for e in advance_returns), Decimal("0"))
 
     return {
@@ -322,7 +380,7 @@ def build_customer_detail(request, key):
             }
             for t in tenants
         ],
-        "payments": PaymentHistoryPaymentSerializer(payments, many=True).data,
+        "payments": payment_lines,
         "advance_returns": AdvanceReturnSerializer(advance_returns, many=True).data,
         "totals": {
             "total_billed": total_billed,
@@ -330,6 +388,98 @@ def build_customer_detail(request, key):
             "total_advance_returned": total_advance_returned,
         },
     }
+
+
+# ------------------------------------------------------------------ edit
+
+
+class EditTransactionSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"))
+    method = serializers.ChoiceField(choices=PaymentMethod.values)
+    date = serializers.DateField()
+
+
+class PaymentRecordEditSerializer(serializers.Serializer):
+    period_label = serializers.CharField(max_length=100)
+    amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"))
+    due_date = serializers.DateField()
+    transactions = EditTransactionSerializer(many=True, required=False)
+    reason = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+
+
+def apply_payment_record_edit(user, payment, validated):
+    """
+    Applies a manual correction to ONE paid / partially paid invoice and its
+    approved collections, then logs it as a PaymentRecordEdit (before / after).
+
+    The change is written to the real Payment / PaymentTransaction rows, so
+    reports, reconciliation, receivables and the dashboard all pick it up.
+    Only this invoice and the collections sent for it are touched.
+
+    Bank rule (same as every other edit of a collection, see
+    common.approval.apply_approval_on_update): a collection switched to / edited
+    as BANK goes back to PENDING and is listed on the Reconciliation page today
+    (it is re-recorded now) until an admin approves it; switched to CASH it
+    becomes a normal approved cash entry.
+    """
+    if _payment_status(payment) not in ("paid", "partial"):
+        raise ValidationError("Only paid or partially paid records can be edited.")
+
+    before = _snapshot(payment)
+    approved = {str(t.id): t for t in _approved_txs(payment)}
+    sent = {str(t["id"]): t for t in validated.get("transactions", [])}
+    if set(sent) - set(approved):
+        raise ValidationError("Only approved collections on this invoice can be edited.")
+
+    period_label = validated["period_label"].strip()
+    if not period_label:
+        raise ValidationError({"period_label": "This field may not be blank."})
+
+    after = {
+        "period_label": period_label,
+        "amount": _money_str(validated["amount"]),
+        "due_date": validated["due_date"].isoformat(),
+        "transactions": [
+            {
+                "id": t["id"],
+                "amount": _money_str(sent[t["id"]]["amount"]) if t["id"] in sent else t["amount"],
+                "method": sent[t["id"]]["method"] if t["id"] in sent else t["method"],
+                "date": sent[t["id"]]["date"].isoformat() if t["id"] in sent else t["date"],
+            }
+            for t in before["transactions"]
+        ],
+    }
+    if after == before:
+        raise ValidationError("No changes to save.")
+
+    with db_transaction.atomic():
+        payment.period_label = after["period_label"]
+        payment.amount = validated["amount"]
+        payment.due_date = validated["due_date"]
+        payment.save(update_fields=["period_label", "amount", "due_date", "updated_at"])
+
+        for tx_id, row in sent.items():
+            tx = approved[tx_id]
+            values = apply_approval_on_update(
+                tx, {"amount": row["amount"], "method": row["method"], "date": row["date"]}
+            )
+            for field, value in values.items():
+                setattr(tx, field, value)
+            fields = list(values) + ["updated_at"]
+            if tx.approval_status == ApprovalStatus.PENDING:
+                # Reconciliation lists bank entries on the day they were recorded.
+                tx.created_at = timezone.now()
+                fields.append("created_at")
+            tx.save(update_fields=fields)
+
+        return PaymentRecordEdit.objects.create(
+            payment=payment,
+            edited_by=user,
+            reason=(validated.get("reason") or "").strip(),
+            before=before,
+            after=after,
+        )
 
 
 # ------------------------------------------------------------------ view
@@ -357,3 +507,23 @@ class PaymentHistoryViewSet(viewsets.ViewSet):
     def retrieve(self, request, pk=None):
         data = build_customer_detail(request, pk)
         return Response(data)
+
+    @action(detail=False, methods=["patch"], url_path=r"payments/(?P<payment_id>[0-9a-fA-F-]{32,36})")
+    def edit_payment(self, request, payment_id=None):
+        """
+        PATCH /api/v1/receivables/payment-history/payments/<payment id>/
+
+        Saves a manual correction to ONE paid / partially paid invoice. It is
+        written to that invoice and its collections (so reports and
+        reconciliation reflect it) and logged as a PaymentRecordEdit.
+        Returns the updated ledger line.
+        """
+        payment = get_object_or_404(
+            _scoped_payment_queryset(request.user).prefetch_related("record_edits__edited_by"), pk=payment_id
+        )
+        serializer = PaymentRecordEditSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        apply_payment_record_edit(request.user, payment, serializer.validated_data)
+
+        payment = _scoped_payment_queryset(request.user).prefetch_related("record_edits__edited_by").get(pk=payment_id)
+        return Response(PaymentHistoryPaymentSerializer(payment).data)

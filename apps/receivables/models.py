@@ -178,6 +178,39 @@ class PaymentTransaction(ApprovalMixin, TimeStampedModel):
         return f"{self.amount} on {self.date} ({self.get_method_display()})"
 
 
+class PaymentRecordEdit(TimeStampedModel):
+    """
+    One manual correction made from the Payment History modal to a PAID or
+    PARTIALLY PAID invoice (and/or its collection entries).
+
+    The edit itself is written to the real Payment / PaymentTransaction rows
+    (so reports, reconciliation and the dashboard reflect it); this row is the
+    append-only audit trail of what changed, by whom and when.
+
+    `before` / `after` are snapshots shaped like:
+        {"period_label": str, "amount": "6500.00", "due_date": "2026-12-05",
+         "transactions": [{"id": "<uuid>", "amount": "5200.00",
+                           "method": "cash", "date": "2026-11-04"}]}
+    """
+
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="record_edits")
+    edited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    reason = models.CharField(max_length=255, blank=True, help_text="Why the record was edited (optional).")
+    before = models.JSONField(help_text="Values shown before this edit.")
+    after = models.JSONField(help_text="Values shown after this edit.")
+
+    class Meta:
+        db_table = "receivables_payment_record_edit"
+        ordering = ["-created_at"]
+        verbose_name = "Payment Record Edit"
+        verbose_name_plural = "Payment Record Edits"
+
+    def __str__(self):
+        return f"Edit of {self.payment} on {self.created_at:%Y-%m-%d}"
+
+
 class CustomIncomeCategory(TimeStampedModel):
     """
     A custom-income category (e.g. "Parking Fee", "Key Deposit"). Modeled
