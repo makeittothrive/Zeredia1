@@ -374,9 +374,36 @@ class ReceivablesSummaryView(APIView):
         custom_income_total = custom_income.aggregate(total=Sum("amount"))["total"] or 0
         custom_income_count = custom_income.count()
 
+        # Optional ?from=YYYY-MM-DD&to=YYYY-MM-DD: money actually RECEIVED in that
+        # window (by payment date, not by the invoice's due date) - the same
+        # basis as the Reports page's Total Income. Approved money only:
+        # rent + advance collections plus approved custom income.
+        def _parse_day(name):
+            raw = request.query_params.get(name)
+            try:
+                return datetime.date.fromisoformat(raw) if raw else None
+            except ValueError:
+                return None
+
+        date_from, date_to = _parse_day("from"), _parse_day("to")
+        total_collected_in_range = None
+        if date_from or date_to:
+            range_tx = PaymentTransaction.objects.approved().filter(payment__in=payments)
+            range_ci = custom_income
+            if date_from:
+                range_tx = range_tx.filter(date__gte=date_from)
+                range_ci = range_ci.filter(date__gte=date_from)
+            if date_to:
+                range_tx = range_tx.filter(date__lte=date_to)
+                range_ci = range_ci.filter(date__lte=date_to)
+            total_collected_in_range = (range_tx.aggregate(total=Sum("amount"))["total"] or 0) + (
+                range_ci.aggregate(total=Sum("amount"))["total"] or 0
+            )
+
         return Response(
             {
                 "total_collected": total_collected + custom_income_total,
+                "total_collected_in_range": total_collected_in_range,
                 "pending_balance": total_pending_balance,
                 "overdue": {"amount": total_overdue, "count": len(overdue_payments)},
                 "custom_income": {"total": custom_income_total, "count": custom_income_count},
