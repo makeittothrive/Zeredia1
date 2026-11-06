@@ -11,6 +11,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.approval import approval_fields_for
+from apps.common.pagination import LargePageNumberPagination
 from apps.common.permissions import IsSuperAdmin, IsSuperAdminOrReadOnly, ScopedToOwnProperty
 
 from .models import BadDebt, CustomIncome, CustomIncomeCategory, Payment, PaymentTransaction
@@ -69,6 +70,7 @@ class PaymentViewSet(viewsets.ModelViewSet):
     / pending / overdue) even though it isn't a stored column.
     """
 
+    pagination_class = LargePageNumberPagination
     permission_classes = [IsAuthenticated, ScopedToOwnProperty]
     filterset_fields = ["tenant", "tenant__room", "tenant__room__property", "type"]
     search_fields = ["tenant__full_name", "period_label"]
@@ -125,7 +127,13 @@ class PaymentViewSet(viewsets.ModelViewSet):
         # horizon, never shrink it below the real today - a past or
         # invalid value is just ignored, so this never hides a period
         # that has genuinely already come due.
-        if self.action in self.SYNCING_ACTIONS:
+        # Only the first page of a list read syncs. The client walks every page
+        # in a row; re-syncing between pages was slow (once per page) and
+        # delete-and-recreated unpaid invoices mid-walk, so rows could shift
+        # between pages and be listed twice or skipped.
+        page_param = self.request.query_params.get("page")
+        is_follow_up_page = self.action == "list" and page_param not in (None, "", "1")
+        if self.action in self.SYNCING_ACTIONS and not is_follow_up_page:
             from apps.tenants.billing import sync_rent_schedule
             from apps.tenants.models import Tenant
 

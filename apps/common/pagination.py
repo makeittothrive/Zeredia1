@@ -22,3 +22,16 @@ class StablePageNumberPagination(PageNumberPagination):
             ):
                 queryset = queryset.order_by(*ordering, "pk")
         return super().paginate_queryset(queryset, request, view)
+
+
+class LargePageNumberPagination(StablePageNumberPagination):
+    """
+    Same stable paging, but with a much larger default page. The Receivables
+    page needs the complete list of invoices, and the frontend fetches every
+    page one after another - at 25 per page that is dozens of sequential
+    requests (each one used to re-sync every open-ended tenant's rent schedule).
+    """
+
+    page_size = 500
+    page_size_query_param = "page_size"
+    max_page_size = 1000
