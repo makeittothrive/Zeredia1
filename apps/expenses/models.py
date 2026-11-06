@@ -114,7 +114,7 @@ class Expense(ApprovalMixin, TimeStampedModel):
     )
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     method = models.CharField(max_length=10, choices=PaymentMethod.choices)
-    description = models.CharField(max_length=255)
+    description = models.CharField(max_length=255, blank=True)
     vendor = models.CharField(max_length=150, blank=True)
     date = models.DateField()
 
@@ -151,3 +151,4 @@ class Expense(ApprovalMixin, TimeStampedModel):
         if not self.category.splits_across_properties:
             return self.amount
         return self.amount / active_property_count if active_property_count else self.amount
+    
