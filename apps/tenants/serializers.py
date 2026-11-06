@@ -449,6 +449,14 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         return round_money(value)
 
     def validate(self, attrs):
+        # Advance (security deposit) is mandatory when a booking is created.
+        # Edits are exempt so older tenants saved without one stay editable.
+        if self.instance is None:
+            advance = attrs.get("advance_amount")
+            if advance is None or advance <= 0:
+                raise serializers.ValidationError(
+                    {"advance_amount": "Advance amount is required and must be greater than 0."}
+                )
         check_in = attrs.get("check_in", getattr(self.instance, "check_in", None))
         check_out = attrs.get("check_out", getattr(self.instance, "check_out", None))
         if check_in and check_out and check_out < check_in:
@@ -563,6 +571,18 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         old_agreed_rent = instance.agreed_rent
         old_first_month_rent = instance.first_month_rent
 
+        old_advance_amount = instance.advance_amount
+
+        # The Advance invoice (a receivables Payment) is created once on
+        # approval from advance_amount. Validate the new advance against it
+        # up front so a rejected edit changes nothing.
+        if (
+            "advance_amount" in validated_data
+            and instance.status == Tenant.Status.ACTIVE
+            and validated_data["advance_amount"] != old_advance_amount
+        ):
+            self._check_advance_change(instance, validated_data["advance_amount"])
+
         # The first month's invoice can only be re-priced while nothing has
         # been collected against it - sync_rent_schedule() never touches an
         # invoice that already has money on it, so silently accepting the
@@ -606,6 +626,9 @@ class TenantWriteSerializer(serializers.ModelSerializer):
         if discount_periods is not None:
             self._sync_discount_periods(instance, discount_periods)
 
+        if instance.status == Tenant.Status.ACTIVE and instance.advance_amount != old_advance_amount:
+            self._sync_advance_invoice(instance)
+
         billing_changed = (
             instance.check_in != old_check_in
             or instance.check_out != old_check_out
@@ -625,6 +648,48 @@ class TenantWriteSerializer(serializers.ModelSerializer):
             sync_rent_schedule(instance)
 
         return instance
+
+    @staticmethod
+    def _advance_invoice(tenant):
+        from apps.receivables.models import Payment
+
+        return tenant.payments.filter(type=Payment.Type.ADVANCE).order_by("due_date").first()
+
+    def _check_advance_change(self, tenant, new_amount):
+        invoice = self._advance_invoice(tenant)
+        if invoice is None:
+            return
+        if invoice.bad_debts.exclude(status="rejected").exists():
+            raise serializers.ValidationError(
+                {"advance_amount": "Advance can't be changed because a bad debt is recorded against it."}
+            )
+        collected = invoice.collected_amount
+        if new_amount < collected:
+            raise serializers.ValidationError(
+                {"advance_amount": f"Advance can't be less than the {collected} already collected against it."}
+            )
+
+    def _sync_advance_invoice(self, tenant):
+        """Keep the Advance invoice in Receivables equal to the tenant's advance_amount."""
+        from apps.receivables.models import Payment
+
+        new_amount = round_money(tenant.advance_amount or 0)
+        invoice = self._advance_invoice(tenant)
+        if invoice is None:
+            if new_amount > 0:
+                Payment.objects.create(
+                    tenant=tenant,
+                    type=Payment.Type.ADVANCE,
+                    amount=new_amount,
+                    due_date=tenant.check_in,
+                    period_label="Advance Payment",
+                )
+        elif new_amount == 0:
+            if invoice.collected_amount == 0:
+                invoice.delete()
+        elif invoice.amount != new_amount:
+            invoice.amount = new_amount
+            invoice.save(update_fields=["amount", "updated_at"])
 
     @staticmethod
     def _sync_documents(tenant, names):
