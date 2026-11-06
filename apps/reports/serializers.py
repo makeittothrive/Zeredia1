@@ -9,9 +9,9 @@ class ReportRangeQuerySerializer(serializers.Serializer):
     """
     Validates the query params for GET /api/v1/reports/range/.
 
-    `from`/`to` default to "first of the current month" -> "today",
-    matching the frontend's own default date-range on first load
-    (Reports.jsx: `firstOfMonth` / `today`). `property` is accepted from
+    `from`/`to` are optional; a missing bound is open-ended (earliest /
+    latest possible date), so omitting both returns all-time data, which is
+    what the Reports page shows on first load. `property` is accepted from
     any caller but is only *honoured* for super_admin - see
     `validate()` - a staff user is always scoped to their own property
     regardless of what they pass, and passing someone else's property
@@ -36,9 +36,9 @@ class ReportRangeQuerySerializer(serializers.Serializer):
         return fields
 
     def validate(self, attrs):
-        today = datetime.date.today()
-        date_from = attrs.get("from") or today.replace(day=1)
-        date_to = attrs.get("to") or today
+        # A missing bound is open-ended, so no params at all = all-time data.
+        date_from = attrs.get("from") or datetime.date.min
+        date_to = attrs.get("to") or datetime.date.max
 
         if date_from > date_to:
             raise serializers.ValidationError({"from": "Must not be after 'to'."})
