@@ -211,7 +211,7 @@ class BaseTenantSerializer(serializers.ModelSerializer):
         """
         Powers the check-out confirmation's "OUTSTANDING BALANCE" warning
         (user guide s9): the total unpaid balance and number of unpaid
-        invoices across *all* of this tenant's payments (rent + advance),
+        rent invoices across this tenant's payments (advance is excluded),
         regardless of role, since Staff can check tenants out too and need
         the same warning Admin gets. This is a check-out safeguard, not
         one of the "restricted" financial figures (advance amount, ID,
@@ -226,6 +226,11 @@ class BaseTenantSerializer(serializers.ModelSerializer):
         balance = Decimal("0")
         count = 0
         for p in obj.payments.all():
+            # Only unpaid RENT blocks check-out. The advance is deliberately
+            # excluded: it may be recorded as e.g. 200 while the tenant only
+            # gives 100, and that shortfall must never stop them leaving.
+            if p.type != "rent":
+                continue
             collected = sum((t.amount for t in p.transactions.all()), Decimal("0"))
             # Whole-number balance (see common.money.round_money) - same
             # rule as Payment.balance, so a leftover of a few fils never

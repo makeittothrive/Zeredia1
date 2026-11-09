@@ -347,12 +347,12 @@ class TenantViewSet(viewsets.ModelViewSet):
     def check_out(self, request, pk=None):
         """Marks an active tenancy as checked out. Room.effective_status updates automatically.
 
-        Refused (400) while the tenant has any unpaid invoice."""
+        Refused (400) while the tenant has any unpaid RENT invoice (advance is ignored)."""
         tenant = self.get_object()
         if tenant.status != Tenant.Status.ACTIVE:
             raise ValidationError({"detail": "Only active tenancies can be checked out."})
 
-        # Block check-out while any invoice (rent or advance) is unpaid.
+        # Block check-out while any RENT invoice is unpaid (advance is exempt).
         # Same definition of "outstanding" the UI warning uses (see
         # BaseTenantSerializer.get_outstanding). Enforced here so it can't
         # be bypassed from the frontend.
@@ -363,8 +363,8 @@ class TenantViewSet(viewsets.ModelViewSet):
                 {
                     "detail": (
                         f"Cannot check out: {tenant.full_name} still owes AED {outstanding['balance']} "
-                        f"across {n} unpaid invoice{'' if n == 1 else 's'}. "
-                        "Clear all outstanding invoices in Receivables first."
+                        f"across {n} unpaid rent invoice{'' if n == 1 else 's'}. "
+                        "Clear the unpaid rent in Receivables first."
                     )
                 }
             )
