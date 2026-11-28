@@ -160,7 +160,7 @@ REST_FRAMEWORK = {
         "rest_framework.filters.OrderingFilter",
     ),
     "DEFAULT_PAGINATION_CLASS": "apps.common.pagination.StablePageNumberPagination",
-    "PAGE_SIZE": env.int("DRF_PAGE_SIZE", default=25),
+    "PAGE_SIZE": env.int("DRF_PAGE_SIZE", default=100),
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_RENDERER_CLASSES": (
         "rest_framework.renderers.JSONRenderer",
