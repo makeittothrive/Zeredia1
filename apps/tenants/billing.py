@@ -51,6 +51,7 @@ file) is the only function that touches the database.
 import calendar
 import datetime
 import re
+import threading
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
@@ -483,6 +484,16 @@ def rent_in_effect(tenant, on_date):
     return rent
 
 
+# True while a sync is running in this thread. The sync itself deletes/creates Payment rows; the
+# signals in apps/tenants/signals.py (which clear Tenant.rent_synced_through when billing-relevant
+# data changes elsewhere) must ignore those writes, or every sync would invalidate itself.
+_sync_state = threading.local()
+
+
+def sync_in_progress():
+    return getattr(_sync_state, "depth", 0) > 0
+
+
 def sync_rent_schedule(tenant, today=None):
     """
     Public entry point. Runs the real sync inside a transaction while holding
@@ -502,7 +513,21 @@ def sync_rent_schedule(tenant, today=None):
 
     with transaction.atomic():
         Tenant.objects.select_for_update().filter(pk=tenant.pk).first()
-        return _sync_rent_schedule_locked(tenant, today=today)
+        _sync_state.depth = getattr(_sync_state, "depth", 0) + 1
+        try:
+            result = _sync_rent_schedule_locked(tenant, today=today)
+        finally:
+            _sync_state.depth -= 1
+        if tenant.check_out is None:
+            real_today = datetime.date.today()
+            sync_date = today or real_today
+            # A sync run "as of" a FUTURE date (Receivables' bill_through filter) only previews
+            # extra invoices; the next normal read must still re-sync to the real today so those
+            # unpaid future invoices are dropped again, exactly as before. So don't record it.
+            synced_through = sync_date if sync_date <= real_today else None
+            # update() on purpose: leaves updated_at alone. Lets read views skip this tenant until tomorrow.
+            Tenant.objects.filter(pk=tenant.pk).update(rent_synced_through=synced_through)
+        return result
 
 
 def _sync_rent_schedule_locked(tenant, today=None):

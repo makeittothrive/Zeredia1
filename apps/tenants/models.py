@@ -196,10 +196,21 @@ class Tenant(TimeStampedModel):
         "Broker.get_or_create_by_name(), called from TenantWriteSerializer.",
     )
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING_APPROVAL)
+    rent_synced_through = models.DateField(
+        null=True,
+        blank=True,
+        editable=False,
+        help_text="Date up to which billing.sync_rent_schedule() last ran for this open-ended tenancy. "
+        "Read views skip tenants already synced through the date they need.",
+    )
 
     class Meta:
         db_table = "tenants_tenant"
         ordering = ["-check_in"]
+        indexes = [
+            models.Index(fields=["status", "check_out"], name="tenant_status_checkout_idx"),
+            models.Index(fields=["check_in"], name="tenant_check_in_idx"),
+        ]
 
     def clean(self):
         super().clean()

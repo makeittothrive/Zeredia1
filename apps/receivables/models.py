@@ -52,6 +52,10 @@ class Payment(TimeStampedModel):
     class Meta:
         db_table = "receivables_payment"
         ordering = ["-due_date"]
+        indexes = [
+            models.Index(fields=["due_date"], name="payment_due_date_idx"),
+            models.Index(fields=["type", "due_date"], name="payment_type_due_idx"),
+        ]
 
     def __str__(self):
         return f"{self.tenant.full_name} - {self.period_label} ({self.amount})"

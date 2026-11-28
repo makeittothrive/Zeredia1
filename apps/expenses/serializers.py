@@ -103,6 +103,9 @@ class ExpenseSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {"tenant_id": "Only 'Advance Return' category entries may be linked to a tenant."}
                 )
+            # New Advance Returns (or edits that clear the tenant) must name the tenant being refunded.
+            if category.is_advance_return and tenant is None and (self.instance is None or "tenant" in attrs):
+                raise serializers.ValidationError({"tenant_id": "Tenant is required for an Advance Return."})
 
         if amount is not None and amount <= 0:
             raise serializers.ValidationError({"amount": "Must be greater than zero."})

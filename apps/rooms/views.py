@@ -52,7 +52,13 @@ class RoomViewSet(viewsets.ModelViewSet):
             "discount_periods",
             Prefetch(
                 "tenants",
-                queryset=Tenant.objects.filter(status=Tenant.Status.ACTIVE),
+                queryset=Tenant.objects.filter(status=Tenant.Status.ACTIVE).prefetch_related(
+                    Prefetch(
+                        "room_shifts",
+                        queryset=TenantRoomShift.objects.filter(status=TenantRoomShift.Status.SCHEDULED),
+                        to_attr="scheduled_shifts_out_prefetched",
+                    )
+                ),
                 to_attr="active_tenants_prefetched",
             ),
             Prefetch(

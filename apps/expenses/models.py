@@ -123,6 +123,7 @@ class Expense(ApprovalMixin, TimeStampedModel):
     class Meta:
         db_table = "expenses_expense"
         ordering = ["-date"]
+        indexes = [models.Index(fields=["date"], name="expense_date_idx")]
 
     def clean(self):
         super().clean()

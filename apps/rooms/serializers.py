@@ -62,6 +62,7 @@ class RoomSerializer(serializers.ModelSerializer):
     effective_status = serializers.SerializerMethodField()
     active_tenants = serializers.SerializerMethodField()
     incoming_shift = serializers.SerializerMethodField()
+    is_available = serializers.SerializerMethodField()
 
     class Meta:
         model = Room
@@ -79,6 +80,7 @@ class RoomSerializer(serializers.ModelSerializer):
             "effective_status",
             "active_tenants",
             "incoming_shift",
+            "is_available",
             "assets",
             "discount_periods",
             "current_active_discount",
@@ -102,6 +104,31 @@ class RoomSerializer(serializers.ModelSerializer):
         if tenants is None:
             tenants = obj.tenants.filter(status=Tenant.Status.ACTIVE)
         return [{"id": t.id, "name": t.full_name} for t in tenants]
+
+    def get_is_available(self, obj):
+        """
+        Whether the New Booking form can offer this room: false only when it
+        is blocked for good - an active tenant with no check-out date and no
+        scheduled shift out, or an incoming scheduled shift whose tenant has
+        no check-out date. Same rule as the property card's `available` count.
+        """
+        from apps.tenants.models import Tenant, TenantRoomShift
+
+        tenants = getattr(obj, "active_tenants_prefetched", None)
+        if tenants is None:
+            tenants = obj.tenants.filter(status=Tenant.Status.ACTIVE)
+        for t in tenants:
+            if t.check_out is not None:
+                continue
+            shifts_out = getattr(t, "scheduled_shifts_out_prefetched", None)
+            if shifts_out is None:
+                shifts_out = t.room_shifts.filter(status=TenantRoomShift.Status.SCHEDULED)
+            if not list(shifts_out):
+                return False
+        incoming = self.get_incoming_shift(obj)
+        if incoming is not None and incoming["tenant_check_out"] is None:
+            return False
+        return True
 
     def get_incoming_shift(self, obj):
         """

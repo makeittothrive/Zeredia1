@@ -150,6 +150,9 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
             open_ended_tenants = Tenant.objects.filter(
                 status=Tenant.Status.ACTIVE, check_out__isnull=True
+            ).filter(
+                # Skip tenants already synced through this horizon (see Tenant.rent_synced_through).
+                Q(rent_synced_through__isnull=True) | Q(rent_synced_through__lt=horizon)
             ).select_related("room")
             if not self.request.user.is_super_admin:
                 open_ended_tenants = open_ended_tenants.filter(room__property_id=self.request.user.property_id)
