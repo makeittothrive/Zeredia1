@@ -240,30 +240,37 @@ class Tenant(TimeStampedModel):
         e.g. rent 1500 with a 500 discount in the first month -> 1000; the same
         tenant checking in on the 16th of a 30-day month -> 500.
 
-        - The First Month Rent override field is deliberately NOT used (it can
-          hold a partial amount), and neither is what has been paid so far: only
-          the billed first-month amount counts, so partial payments never change
-          the commission.
+        - If the admin set the First Month Rent override (e.g. a 2 Dec check-in
+          auto-prorates to 1452 but the admin bills the full 1500), that value
+          IS the first invoice, so commission is calculated on it too. Using the
+          prorated figure here made the commission disagree with the invoice
+          (145 instead of 150 at 10%).
+        - What has been paid so far is never used: only the billed first-month
+          amount counts, so partial payments never change the commission.
         - Non-monthly rooms (daily/weekly) keep using the agreed rent.
 
         Used by brokers_summary, the commission payment check and the tenant
         history modal so all three always agree.
         """
         # Local import: billing is a pure module that other tenant code imports.
-        from .billing import MONTHLY, generate_rent_periods, rent_changes_for
+        from .billing import MONTHLY, apply_first_month_override, generate_rent_periods, rent_changes_for
 
         if not self.room_id or self.room.rent_term != MONTHLY:
             return self.agreed_rent
-        periods = generate_rent_periods(
-            self.check_in,
-            self.check_out,
-            self.agreed_rent,
-            list(self.discount_periods.all()),
-            rent_term=MONTHLY,
-            # An open-ended tenancy only bills up to this date: check-in itself
-            # is enough to produce the first month and nothing more.
-            bill_through=self.check_in if self.check_out is None else None,
-            rent_changes=rent_changes_for(self),
+        periods = apply_first_month_override(
+            generate_rent_periods(
+                self.check_in,
+                self.check_out,
+                self.agreed_rent,
+                list(self.discount_periods.all()),
+                rent_term=MONTHLY,
+                # An open-ended tenancy only bills up to this date: check-in itself
+                # is enough to produce the first month and nothing more.
+                bill_through=self.check_in if self.check_out is None else None,
+                rent_changes=rent_changes_for(self),
+            ),
+            self.first_month_rent,
+            MONTHLY,
         )
         return periods[0].amount if periods else self.agreed_rent
 

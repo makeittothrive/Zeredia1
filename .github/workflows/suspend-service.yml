@@ -1,0 +1,73 @@
+name: Suspend or resume service
+
+# Manual only: Actions tab -> "Suspend or resume service" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do"
+        type: choice
+        options:
+          - suspend
+          - resume
+        default: suspend
+
+env:
+  # Edit these two lines to change what visitors see while suspended.
+  SUSPEND_TITLE: "Service Suspended"
+  SUSPEND_MESSAGE: "This service has been temporarily suspended due to an outstanding payment. Please contact the team to restore access."
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Suspend (backup DB, stop app, show suspended page)
+        if: ${{ inputs.action == 'suspend' }}
+        run: |
+          # Caddyfile that answers every request with a 503 suspended page
+          cat > suspended.Caddyfile <<EOF
+          {\$DOMAIN} {
+          	header Content-Type "text/html; charset=utf-8"
+          	header Cache-Control "no-store"
+          	respond \`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${SUSPEND_TITLE}</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif;background:#f5f5f4;color:#1c1917}main{max-width:480px;padding:32px;text-align:center}h1{font-size:28px;margin:0 0 12px}p{font-size:16px;line-height:1.5;margin:0;color:#57534e}</style></head><body><main><h1>${SUSPEND_TITLE}</h1><p>${SUSPEND_MESSAGE}</p></main></body></html>\` 503
+          }
+          EOF
+
+          SSH="ssh -i ~/.ssh/deploy_key"
+          T="${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}"
+          scp -i ~/.ssh/deploy_key suspended.Caddyfile "$T:/srv/zeredia/Caddyfile.suspended"
+
+          $SSH "$T" '
+            set -e
+            cd /srv/zeredia
+            mkdir -p backups
+            if docker compose ps --status running --services | grep -qx db; then
+              docker compose exec -T db sh -c "pg_dump -U \"\$POSTGRES_USER\" \"\$POSTGRES_DB\"" \
+                | gzip > "backups/pre-suspend-$(date +%F-%H%M).sql.gz"
+              ls -lh backups | tail -n 3
+            else
+              echo "db not running, skipping backup (already suspended?)"
+            fi
+            docker compose stop web scheduler db
+            cp Caddyfile.suspended Caddyfile
+            docker compose up -d --no-deps caddy
+            docker compose restart caddy
+            docker compose ps -a
+          '
+
+      - name: Resume (restore real Caddyfile, start everything)
+        if: ${{ inputs.action == 'resume' }}
+        run: |
+          SSH="ssh -i ~/.ssh/deploy_key"
+          T="${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}"
+          scp -i ~/.ssh/deploy_key deploy/Caddyfile "$T:/srv/zeredia/Caddyfile"
+          $SSH "$T" "cd /srv/zeredia && docker compose up -d && docker compose restart caddy && docker compose ps"
