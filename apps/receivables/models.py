@@ -5,7 +5,7 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Sum
 
-from apps.common.approval import ApprovalMixin, ApprovalQuerySet
+from apps.common.approval import ApprovalMixin, ApprovalQuerySet, ApprovalStatus
 from apps.common.models import TimeStampedModel
 from apps.common.money import round_money
 
@@ -67,20 +67,31 @@ class Payment(TimeStampedModel):
         can object-check a Payment the same way it checks CustomIncome/Expense."""
         return self.tenant.room.property_id
 
+    def _tx_list(self):
+        # .all() (not .aggregate/.filter) so these ride the `transactions` prefetch:
+        # no extra SQL query per invoice when listing receivables.
+        return list(self.transactions.all())
+
     @property
     def collected_amount(self):
         """Everything recorded against the invoice, pending bank entries included (the tenant HAS paid)."""
-        return self.transactions.aggregate(total=Sum("amount"))["total"] or 0
+        return sum((t.amount for t in self._tx_list()), Decimal("0"))
 
     @property
     def approved_collected_amount(self):
         """Only approved money - this is what counts in the accounts."""
-        return self.transactions.approved().aggregate(total=Sum("amount"))["total"] or 0
+        return sum(
+            (t.amount for t in self._tx_list() if t.approval_status == ApprovalStatus.APPROVED),
+            Decimal("0"),
+        )
 
     @property
     def pending_amount(self):
         """Bank money recorded but not yet approved - shown separately, not counted in the accounts."""
-        return self.transactions.pending().aggregate(total=Sum("amount"))["total"] or 0
+        return sum(
+            (t.amount for t in self._tx_list() if t.approval_status == ApprovalStatus.PENDING),
+            Decimal("0"),
+        )
 
     def _bad_debt_total(self, status):
         # Reads .all() (not an aggregate) so it rides a `bad_debts` prefetch where one exists.
