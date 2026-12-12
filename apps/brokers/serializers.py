@@ -2,6 +2,7 @@ from rest_framework import serializers
 
 from apps.common.money import round_money
 from apps.properties.models import Property
+from apps.tenants.models import Tenant
 
 from .models import Broker, BrokerPayment, BrokerSettings
 
@@ -111,6 +112,10 @@ class BrokerPaymentSerializer(serializers.ModelSerializer):
         # balance - mirrors PaymentViewSet.record_payment's balance check.
         tenant = attrs.get("tenant") or getattr(self.instance, "tenant", None)
         amount = attrs.get("amount")
+        if tenant is not None and tenant.status not in (Tenant.Status.ACTIVE, Tenant.Status.CHECKED_OUT):
+            raise serializers.ValidationError(
+                {"tenant": "Commission can only be paid for approved bookings."}
+            )
         if tenant is not None and amount is not None:
             from django.db.models import Sum
 

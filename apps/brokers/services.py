@@ -10,6 +10,10 @@ from apps.tenants.models import Tenant
 
 from .models import Broker, BrokerPayment, BrokerSettings
 
+# Commission is only earned once the booking is approved. A checked-out
+# tenant was approved earlier, so their commission is still owed.
+COMMISSION_STATUSES = [Tenant.Status.ACTIVE, Tenant.Status.CHECKED_OUT]
+
 
 def sync_commission_expense(broker_payment):
     """
@@ -108,13 +112,14 @@ def brokers_summary(month=None):
       tenants are flagged as due *this* month; it never filters out rows.
     """
     paid_by_tenant = dict(
-        BrokerPayment.objects.values("tenant_id").annotate(total=Sum("amount")).values_list("tenant_id", "total")
+        BrokerPayment.objects.filter(tenant__status__in=COMMISSION_STATUSES)
+        .values("tenant_id").annotate(total=Sum("amount")).values_list("tenant_id", "total")
     )
 
     brokers = list(Broker.objects.all().order_by("name"))
 
     tenants = (
-        Tenant.objects.filter(broker_id__in=[b.id for b in brokers])
+        Tenant.objects.filter(broker_id__in=[b.id for b in brokers], status__in=COMMISSION_STATUSES)
         .select_related("room", "room__property", "broker")
         .prefetch_related("discount_periods", "room_shifts")  # used by commission_base_rent
         .order_by("-check_in")

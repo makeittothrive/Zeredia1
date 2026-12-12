@@ -188,7 +188,7 @@ def _broker_block(tenant):
     """Same formula as brokers.services.brokers_summary: one-off first month rent * rate,
     with the rate resolved per BrokerSettings.rate_for_tenant() (outside vs staff
     broker, and stay length for staff brokers)."""
-    if not tenant.broker_name:
+    if not tenant.broker_name or tenant.status not in (Tenant.Status.ACTIVE, Tenant.Status.CHECKED_OUT):
         return None
     rate = BrokerSettings.rate_for_tenant(tenant)
     commission = (tenant.commission_base_rent * rate).quantize(Decimal("0.01"))
